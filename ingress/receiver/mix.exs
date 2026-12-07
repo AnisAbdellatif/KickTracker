@@ -31,7 +31,7 @@ defmodule Receiver.MixProject do
       {:exqlite, "~> 0.41.0"},
       {:req, "~> 0.7.4"},
       # Validates our envelopes against contracts/envelope.schema.json.
-      {:jsv, "~> 0.24.0", only: :test},
+      {:jsv, "~> 0.28.3", only: :test},
       {:stream_data, "~> 1.4", only: :test}
     ]
   end

@@ -32,5 +32,6 @@ defmodule KickTracker.Kick.HTTP do
 
   defp method("GET"), do: :get
   defp method("POST"), do: :post
+  defp method("PATCH"), do: :patch
   defp method("DELETE"), do: :delete
 end

@@ -45,7 +45,7 @@ defmodule Sim.Payloads do
     }
   end
 
-  @doc "One entry of `GET /public/v1/livestreams`; nil when the channel is offline."
+  @doc "One entry of `GET /public/v1/livestreams` (deprecated v1); nil when offline."
   @spec livestream(Channel.t(), DateTime.t()) :: map() | nil
   def livestream(%Channel{} = channel, at) do
     case Schedule.stream_at(channel, at) do
@@ -67,6 +67,36 @@ defmodule Sim.Payloads do
           "viewer_count" => viewers(channel, window, at),
           "thumbnail" => asset(channel, "thumbnail"),
           "profile_picture" => asset(channel, "profile")
+        }
+    end
+  end
+
+  @doc "One entry of `GET /public/v1/users/livestreams`; nil when the channel is offline."
+  @spec user_livestream(Channel.t(), DateTime.t()) :: map() | nil
+  def user_livestream(%Channel{} = channel, at) do
+    case Schedule.stream_at(channel, at) do
+      nil ->
+        nil
+
+      window ->
+        segment = StreamState.at(channel, window, at)
+
+        %{
+          "id" => uuid({:livestream, channel.seed, window.started_at}),
+          "title" => segment.title,
+          "language_code" => channel.language,
+          "tags" => [],
+          "has_mature_content" => false,
+          "viewer_count" => viewers(channel, window, at),
+          "thumbnail" => asset(channel, "thumbnail"),
+          "started_at" => iso(window.started_at),
+          "category" => category(segment.category),
+          "channel" => %{"slug" => channel.slug},
+          "broadcaster_user" => %{
+            "id" => channel.user_id,
+            "username" => channel.username,
+            "profile_picture" => asset(channel, "profile")
+          }
         }
     end
   end

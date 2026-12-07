@@ -37,11 +37,13 @@ is [KICK.md](KICK.md); this section is the part the design rests on.
 
 `https://api.kick.com/public/v1`, documented, app token.
 
-- `GET /livestreams`: `viewer_count`, `started_at`, `stream_title`,
-  category, language, tags, mature flag. Up to **50 channels per request**
-  (`broadcaster_user_id` repeated). Also filters by `category_id` and
-  `language`, sorts by `viewer_count`, `limit` up to 100: usable later for
-  category rankings.
+- `GET /users/livestreams` (replaces the deprecated `/public/v1/livestreams`):
+  `viewer_count`, `started_at`, `title` (`stream_title` in kicksdk's parsed shape),
+  category, `language_code` (`language`), tags, mature flag, thumbnail,
+  broadcaster `profile_picture`. Up to **100 channels per request**
+  (`user_id` repeated; `Viewers` batches at 50). No `channel_id` (comes from v2).
+  For category rankings later: `GET /public/v2/livestreams` (cursor-paginated,
+  no sort).
 - `GET /channels`: slug, broadcaster id, title, category, `stream` (is_live,
   viewer_count, start time, language, tags), description, banner, and
   **subscriber counts** (`active_subscribers_count`,
@@ -148,9 +150,9 @@ KickPlus uses). The only source of the **total follower count**
   IPs: **test from the VPS before relying on it**.
 - Light use only: one channel per request, every 15 min while live and once a
   day offline (§3).
-- Read `followers_count`, and `chatroom.id` (the only source of the id chat
-  needs), and discard the rest. The response also carries a
-  `playback_url` with a signed token; it is never stored or logged.
+- Read `followers_count`, `id` (`kick_channel_id`), and `chatroom.id` (the only
+  source of the ids chat needs), and discard the rest. The response also
+  carries a `playback_url` with a signed token; it is never stored or logged.
 - Isolated in its own module so it can be replaced. Failures are gaps, never
   zeros; `channel.followed` keeps counting gross follows meanwhile.
 - Observed (2026-09-24): 200 with `followers_count` from a home machine; the
