@@ -1,6 +1,6 @@
 defmodule KickTracker.Kick.API do
   @moduledoc """
-  Kick's public API (`<KICK_API_URL>/public/v1`), with the app token.
+  Kick's official public API (`<KICK_API_URL>`), with the app token.
 
   Every function returns `{:ok, data}` or `{:error, reason}` and never
   raises: a failed request is a gap for the caller to record, never a

@@ -415,8 +415,8 @@ defmodule KickTracker.Tracking.ChannelServer do
     state
   end
 
-  # The livestream carries Kick's channel id, which the chat feed's
-  # per-channel topic uses.
+  # Legacy v1 `/livestreams` carried Kick's channel id; `/public/v1/users/livestreams`
+  # does not (it comes from v2 in `Followers`), so this only applies when present.
   # Only that field is passed on: this process's copy of the row may be
   # older than what others learnt meanwhile (a chatroom id).
   defp learn_channel_id(%{channel: %{kick_channel_id: nil} = channel} = state, id)

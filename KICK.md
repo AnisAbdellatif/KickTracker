@@ -25,7 +25,7 @@ the reasons for each choice are in [decisions.md](decisions.md).
 | Every Kick URL and key | configuration: `KICK_API_URL`, `KICK_ID_URL`, `KICK_V2_URL`, `KICK_REALTIME_URL`, `KICK_PUBLIC_KEY`, `KICK_FILES_URL`; as kicksdk's endpoints map in `app/lib/kick_tracker/kick/endpoints.ex` |
 | Sending what kicksdk builds | `app/lib/kick_tracker/kick/http.ex` (Req, our User-Agent) |
 | Public API, token, public key | `app/lib/kick_tracker/kick/` (`api.ex`, `token.ex`, `public_key.ex`) |
-| v2 (followers, chatroom id) | `app/lib/kick_tracker/kick/v2.ex` |
+| v2 (followers, channel id, chatroom id) | `app/lib/kick_tracker/kick/v2.ex` |
 | Webhook signature | `app/lib/kick_tracker/kick/signature.ex`, `ingress/receiver/lib/receiver/signature.ex` (our own, from before kicksdk 0.2.0's verify took raw bytes; decisions.md, "Kick through kicksdk") |
 | Webhook bodies into facts | `app/lib/kick_tracker/events/facts.ex` |
 | The chat feed (Centrifugo) | `app/lib/kick_tracker/tracking/chat_socket.ex`; reconnects as kicksdk's §6.1 table says (terminal closes wait on `Kicksdk.Realtime.Backoff`) |

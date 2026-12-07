@@ -148,7 +148,7 @@ defmodule KickTracker.Channels do
 
       with {:ok, channel} <- result do
         broadcast({:added, channel.id})
-        # A first follower reading, which also learns the chatroom id.
+        # A first follower reading, which also learns the channel and chatroom ids.
         KickTracker.Workers.FollowerPoll.enqueue(channel.id, :added)
         {:ok, channel}
       end

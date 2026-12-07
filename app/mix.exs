@@ -5,7 +5,7 @@ defmodule KickTracker.MixProject do
     [
       app: :kick_tracker,
       version: "0.1.0",
-      elixir: "~> 1.17",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
@@ -89,7 +89,7 @@ defmodule KickTracker.MixProject do
       {:mint_web_socket, "~> 1.0"},
       # Everything known about talking to Kick: requests, parsers, the
       # realtime chat protocol, webhook verification (KICK.md).
-      {:kicksdk, "~> 0.2.0"},
+      {:kicksdk, "~> 0.4.0-beta.8"},
       # The collector's local journal (project.md §10.2), as the receiver's spool.
       {:exqlite, "~> 0.41.0"},
       # Errors kept in our own database, with a dashboard under /admin (§18.2).

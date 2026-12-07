@@ -78,10 +78,15 @@ defmodule KickTracker.Collector.SourcesTest do
     assert state.requests == []
 
     {ops, effects, state} =
-      Followers.record(%{channels: [never]}, {:ok, %{followers: 9, chatroom_id: 77}}, @at, state)
+      Followers.record(
+        %{channels: [never]},
+        {:ok, %{followers: 9, chatroom_id: 77, channel_id: 55}},
+        @at,
+        state
+      )
 
-    assert ops == [{:follower_sample, 4, @at, 9}, {:channel_ids, 4, nil, 77}]
-    assert effects == [{:channel, never.id, %{chatroom_id: 77}}]
+    assert ops == [{:follower_sample, 4, @at, 9}, {:channel_ids, 4, 55, 77}]
+    assert effects == [{:channel, never.id, %{kick_channel_id: 55, chatroom_id: 77}}]
 
     {[], [], state} = Followers.record(%{channels: [stale]}, {:error, :timeout}, @at, state)
     {units, _} = Followers.units([stale], state, DateTime.add(@at, 60))
