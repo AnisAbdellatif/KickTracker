@@ -189,6 +189,7 @@ defmodule KickTracker.Tracking.FollowersSimTest do
     assert [%{followers: n}] = rows("follower_samples", ["observed_at"])
     assert n == Sim.Curve.followers(sim, Sim.Server.now()) or n > 0
     assert Channels.get!(c.id).chatroom_id == sim.chatroom_id
+    assert Channels.get!(c.id).kick_channel_id == sim.channel_id
     # (Learning the chatroom starts the chat, which has coverage of its own.)
     assert [%{ok: true}] = rows("coverage", ["id"]) |> Enum.filter(&(&1.source == "followers"))
   end
@@ -249,7 +250,7 @@ defmodule KickTracker.Tracking.ChatSimTest do
     Manager.sync()
     # The chatroom id arrives after the channel's processes started (in
     # production, from the first follower reading): the socket connects then.
-    # The channel id is known already (`/livestreams`), so no poll moves the
+    # The channel id is known already, so no follower poll moves the
     # socket mid-test.
     c =
       Channels.put_ids(
@@ -549,12 +550,14 @@ defmodule KickTracker.Tracking.ChatSimTest do
   end
 
   @tag :channel_id_unknown
-  test "the channel's id, learnt from a poll, adds its feeds: a host leaving arrives there", %{
-    channel: c,
-    sim: sim,
-    socket: socket
-  } do
+  test "the channel's id, learnt from a follower poll, adds its feeds: a host leaving arrives there",
+       %{
+         channel: c,
+         sim: sim,
+         socket: socket
+       } do
     feed = "channel.#{sim.channel_id}"
+    run_source(KickTracker.Collector.Sources.Followers)
     assert eventually(fn -> Sim.Realtime.Hub.listened?(feed) end, 200)
     assert eventually(fn -> ChatSocket.subscribed?(socket) end, 200)
     assert :sys.get_state(socket).channel.kick_channel_id == sim.channel_id

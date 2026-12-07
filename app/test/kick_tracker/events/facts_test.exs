@@ -90,4 +90,30 @@ defmodule KickTracker.Events.FactsTest do
     assert Facts.parse(envelope("channel.subscription.gifts", %{"giftees" => []}), 1) == :none
     assert Facts.parse(envelope("channel.followed", "not json"), 1) == :none
   end
+
+  test "typed events we do not turn into facts still return :none" do
+    ch = sim_channel()
+    msg = %{id: "01J00000000000000000000001", content: "hi", sender_id: 5, at: @at, reply_to: nil}
+
+    assert Facts.parse(
+             envelope("chat.message.sent", Sim.Payloads.chat_message_sent(ch, msg)),
+             1
+           ) == :none
+
+    assert Facts.parse(envelope("moderation.banned", Sim.Payloads.banned(ch, 5, false, @at)), 1) ==
+             :none
+
+    assert Facts.parse(
+             envelope(
+               "channel.reward.redemption.updated",
+               Sim.Payloads.reward_redemption(
+                 ch,
+                 5,
+                 %{"id" => "r1", "title" => "t", "cost" => 1},
+                 @at
+               )
+             ),
+             1
+           ) == :none
+  end
 end

@@ -147,6 +147,39 @@ defmodule Sim.Http.RouterTest do
     end
   end
 
+  describe "GET /public/v1/users/livestreams" do
+    test "returns live streams in the v1 users/livestreams shape and parses with kicksdk", %{
+      base: base,
+      scenario: scenario
+    } do
+      big = Scenario.channel(scenario, "bigstreamer")
+      weekender = Scenario.channel(scenario, "weekender")
+      t = token(base)
+
+      {:ok, [req]} =
+        Kicksdk.PublicApi.livestreams_requests(t, [big.user_id, weekender.user_id], %{api: base})
+
+      resp =
+        Req.get!(
+          url: req["url"],
+          headers: req["headers"],
+          retry: false,
+          decode_body: false
+        )
+
+      assert resp.status == 200
+      assert {:ok, [stream]} = Kicksdk.PublicApi.parse_livestreams(resp.status, resp.body)
+      assert stream["broadcaster_user_id"] == big.user_id
+      assert stream["slug"] == "bigstreamer"
+      assert stream["channel_id"] == nil
+      assert stream["started_at"] == "2026-01-05T20:00:00Z"
+      assert stream["viewer_count"] > 0
+
+      many = for n <- 1..101, do: {:user_id, n}
+      assert get(base, "/public/v1/users/livestreams", token: t, params: many).status == 400
+    end
+  end
+
   describe "GET /public/v1/channels" do
     test "returns live and offline channels alike, in the order asked for", %{base: base} do
       response =

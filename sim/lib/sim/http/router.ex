@@ -6,7 +6,7 @@ defmodule Sim.Http.Router do
 
     * `POST /oauth/token` — app access tokens (id.kick.com)
     * `GET /public/v1/public-key`, `/channels`, `/livestreams`,
-      and `/events/subscriptions` (api.kick.com)
+      `/users/livestreams`, and `/events/subscriptions` (api.kick.com)
     * `GET /api/v2/channels/:slug` — the private endpoint (kick.com)
     * `POST /api/v1/realtime/connection`,
       `/api/v1/realtime/channels/:id/chat/connection` and
@@ -25,6 +25,7 @@ defmodule Sim.Http.Router do
   alias Sim.{Payloads, Scenario, Server, Webhooks}
 
   @max_per_request 50
+  @max_livestreams_per_request 100
 
   plug(:match)
   plug(Plug.Parsers, parsers: [:urlencoded, :json], json_decoder: Jason, pass: ["*/*"])
@@ -70,25 +71,27 @@ defmodule Sim.Http.Router do
   get "/public/v1/livestreams" do
     with_token(conn, fn ->
       params = query(conn)
-      scenario = Server.scenario()
-      at = Server.now()
-
       ids = params |> Map.get("broadcaster_user_id", []) |> Enum.map(&to_integer/1)
       limit = params |> Map.get("limit", []) |> List.first() |> to_limit()
 
-      wanted =
-        if ids == [],
-          do: scenario.channels,
-          else: Enum.filter(scenario.channels, &(&1.user_id in ids))
-
       live =
-        wanted
-        |> Enum.map(&Payloads.livestream(&1, at))
-        |> Enum.reject(&is_nil/1)
+        live_for_users(ids, &Payloads.livestream/2)
         |> sort(params |> Map.get("sort", []) |> List.first())
         |> Enum.take(limit)
 
       json(conn, 200, Payloads.ok(live))
+    end)
+  end
+
+  get "/public/v1/users/livestreams" do
+    with_token(conn, fn ->
+      ids = conn |> query() |> Map.get("user_id", []) |> Enum.map(&to_integer/1)
+
+      if length(ids) > @max_livestreams_per_request do
+        json(conn, 400, Payloads.error("Invalid request"))
+      else
+        json(conn, 200, Payloads.ok(live_for_users(ids, &Payloads.user_livestream/2)))
+      end
     end)
   end
 
@@ -231,6 +234,20 @@ defmodule Sim.Http.Router do
     if Server.valid_token?(token),
       do: fun.(),
       else: json(conn, 401, Payloads.error("Unauthorized"))
+  end
+
+  defp live_for_users(ids, builder) do
+    scenario = Server.scenario()
+    at = Server.now()
+
+    wanted =
+      if ids == [],
+        do: scenario.channels,
+        else: Enum.filter(scenario.channels, &(&1.user_id in ids))
+
+    wanted
+    |> Enum.map(&builder.(&1, at))
+    |> Enum.reject(&is_nil/1)
   end
 
   defp sort(livestreams, "viewer_count"),

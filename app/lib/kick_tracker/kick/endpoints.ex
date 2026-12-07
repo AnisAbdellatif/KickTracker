@@ -6,8 +6,8 @@ defmodule KickTracker.Kick.Endpoints do
   same code talks to the real Kick or to the fake one.
 
   The one place our settings and kicksdk's names meet: our API URL stops
-  before `/public/v1` (kicksdk's `api` includes it), and our v2 URL is the
-  website's `/api/v2` (kicksdk's `website` is the site itself).
+  before `/public/v1` (as kicksdk's `api` does since 0.3.0), and our v2
+  URL is the website's `/api/v2` (kicksdk's `website` is the site itself).
   """
 
   # Never left out: kicksdk would fill a missing one with the real Kick's.
@@ -28,7 +28,7 @@ defmodule KickTracker.Kick.Endpoints do
     kick = Keyword.merge(Application.get_env(:kick_tracker, :kick, []), overrides)
 
     %{
-      api: url(kick, :api_url) <> "/public/v1",
+      api: kick |> url(:api_url) |> String.trim_trailing("/"),
       id: url(kick, :id_url),
       website:
         kick |> url(:v2_url) |> String.trim_trailing("/") |> String.replace_suffix("/api/v2", ""),

@@ -6,14 +6,14 @@ defmodule KickTracker.Collector.Sources.Followers do
   One channel per request, one request at a time, a few per cycle, so v2
   never sees a burst (§14).
 
-  A reading also stores the channel's chatroom id when it wasn't known,
-  which chat needs. A failed reading is a gap (coverage source
-  `followers`), never a zero. A channel whose readings keep failing (v2
-  behind Cloudflare, a 404 after a rename) backs off: tried again 10
-  minutes after the first failure, then 20, 40, ... up to 6 hours; one
-  success resets it. The
-  failures are kept in the journal, so a restart doesn't reset the
-  backoff. Requests (a stream's start and end) are always served.
+  A reading also stores the channel's Kick channel id and chatroom id when
+  they weren't known (or changed), which chat needs. A failed reading is a
+  gap (coverage source `followers`), never a zero. A channel whose readings
+  keep failing (v2 behind Cloudflare, a 404 after a rename) backs off:
+  tried again 10 minutes after the first failure, then 20, 40, ... up to 6
+  hours; one success resets it. The failures are kept in the journal, so a
+  restart doesn't reset the backoff. Requests (a stream's start and end) are
+  always served.
   """
 
   @behaviour KickTracker.Collector.Source
@@ -87,18 +87,27 @@ defmodule KickTracker.Collector.Sources.Followers do
   @impl true
   def record(
         %{channels: [c]},
-        {:ok, %{followers: followers, chatroom_id: chatroom_id}},
+        {:ok, %{followers: followers, chatroom_id: chatroom_id} = data},
         at,
         state
       ) do
     ops = [{:follower_sample, c.id, at, followers}]
     state = forget_failures(state, c.id)
 
+    channel_id = Map.get(data, :channel_id)
+    new_channel_id = if channel_id && channel_id != c.kick_channel_id, do: channel_id
+    new_chatroom_id = if chatroom_id && chatroom_id != c.chatroom_id, do: chatroom_id
+
+    fields =
+      [kick_channel_id: new_channel_id, chatroom_id: new_chatroom_id]
+      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+      |> Map.new()
+
     {ops, effects} =
-      if chatroom_id && chatroom_id != c.chatroom_id,
+      if map_size(fields) > 0,
         do:
-          {ops ++ [{:channel_ids, c.id, nil, chatroom_id}],
-           [{:channel, c.id, %{chatroom_id: chatroom_id}}]},
+          {ops ++ [{:channel_ids, c.id, new_channel_id, new_chatroom_id}],
+           [{:channel, c.id, fields}]},
         else: {ops, []}
 
     {ops, effects, %{state | last: Map.put(state.last, c.id, at)}}

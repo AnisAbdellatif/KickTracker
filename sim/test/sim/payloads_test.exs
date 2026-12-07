@@ -94,6 +94,8 @@ defmodule Sim.PayloadsTest do
     test "livestreams has no entry at all for an offline channel" do
       assert Payloads.livestream(channel(), @live) != nil
       assert Payloads.livestream(channel(), @offline) == nil
+      assert Payloads.user_livestream(channel(), @live) != nil
+      assert Payloads.user_livestream(channel(), @offline) == nil
     end
 
     test "v2 carries the follower total, the chatroom id and the doubled channel id" do
