@@ -17,6 +17,7 @@ defmodule KickTrackerWeb.Admin.AnomaliesLive do
   use KickTrackerWeb, :live_view
 
   alias KickTracker.{Anomalies, Channels, Reports}
+  alias Phoenix.LiveView.AsyncResult
 
   @refresh_ms 60_000
 
@@ -40,12 +41,34 @@ defmodule KickTrackerWeb.Admin.AnomaliesLive do
   end
 
   def handle_params(_params, _uri, socket) do
-    %{findings: findings, live?: live?} = Anomalies.recent(Channels.list_all())
+    {:noreply, load_recent(socket)}
+  end
 
+  defp load_recent(socket) do
+    recent =
+      case socket.assigns[:recent] do
+        %AsyncResult{} = current -> AsyncResult.loading(current)
+        _ -> AsyncResult.loading()
+      end
+
+    socket
+    |> assign(recent: recent)
+    |> start_async(:recent, fn -> Anomalies.recent(Channels.list_all()) end)
+  end
+
+  @impl true
+  def handle_async(:recent, {:ok, recent}, socket) do
     {:noreply,
      socket
-     |> assign(findings: findings)
-     |> schedule(live?)}
+     |> assign(recent: AsyncResult.ok(recent))
+     |> schedule(recent.live?)}
+  end
+
+  def handle_async(:recent, {:exit, reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(recent: AsyncResult.failed(socket.assigns.recent, {:exit, reason}))
+     |> schedule(false)}
   end
 
   # Read again in a minute while a stream shown is live: its findings move
@@ -63,7 +86,7 @@ defmodule KickTrackerWeb.Admin.AnomaliesLive do
   end
 
   def handle_info(:refresh, socket),
-    do: handle_params(%{}, nil, assign(socket, refresh_ref: nil))
+    do: {:noreply, socket |> assign(refresh_ref: nil) |> load_recent()}
 
   @impl true
   def render(%{live_action: :show} = assigns) do
@@ -169,51 +192,64 @@ defmodule KickTrackerWeb.Admin.AnomaliesLive do
         <.review_note />
 
         <.panel title={gettext("Findings")} icon="hero-magnifying-glass" flush>
-          <div class="overflow-x-auto">
-            <table id="anomalies" class="table table-sm">
-              <thead>
-                <tr>
-                  <th>{gettext("When")}</th><th>{gettext("Channel")}</th><th>
-                    {gettext("Finding")}
-                  </th><th>{gettext("What was seen")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  :for={r <- @findings}
-                  id={"finding-#{r.stream.id}-#{r.finding.kind}-#{DateTime.to_unix(r.finding.from)}"}
-                  class="hover:bg-base-200 cursor-pointer"
-                  phx-click={JS.navigate(~p"/admin/anomalies/#{r.stream.id}")}
-                >
-                  <td class="whitespace-nowrap">
-                    <.time at={r.finding.from} /> – <.time at={r.finding.to} fmt="time" />
-                  </td>
-                  <td class="whitespace-nowrap">
-                    <.link
-                      navigate={~p"/admin/anomalies/#{r.stream.id}"}
-                      class="font-medium hover:underline"
-                    >
-                      {r.channel.slug}
-                    </.link>
-                    <span :if={is_nil(r.stream.ended_at)} class="live-pill">{gettext("live")}</span>
-                    <.status_pill :if={r.stream.excluded?}>{gettext("excluded")}</.status_pill>
-                    <div class="text-muted text-xs">
-                      {gettext("stream of")} <.time at={r.stream.started_at} />
-                    </div>
-                  </td>
-                  <td class="whitespace-nowrap">
-                    <.status_pill tone={:warn}>{label(r.finding.kind)}</.status_pill>
-                  </td>
-                  <td class="min-w-80 text-sm">{describe(r.finding)}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <.empty_state
-            :if={@findings == []}
-            icon="hero-check-circle"
-            title={gettext("Nothing stood out in the channels' latest streams.")}
-          />
+          <.async_result :let={recent} assign={@recent}>
+            <:loading>
+              <div class="text-muted flex items-center gap-2 p-6 text-sm">
+                <span class="loading loading-spinner loading-sm" />
+                {gettext("Checking streams…")}
+              </div>
+            </:loading>
+            <:failed :let={_reason}>
+              <p class="p-6 text-sm text-error">
+                {gettext("Could not load anomalies. Try refreshing the page.")}
+              </p>
+            </:failed>
+            <div class="overflow-x-auto">
+              <table id="anomalies" class="table table-sm">
+                <thead>
+                  <tr>
+                    <th>{gettext("When")}</th><th>{gettext("Channel")}</th><th>
+                      {gettext("Finding")}
+                    </th><th>{gettext("What was seen")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    :for={r <- recent.findings}
+                    id={"finding-#{r.stream.id}-#{r.finding.kind}-#{DateTime.to_unix(r.finding.from)}"}
+                    class="hover:bg-base-200 cursor-pointer"
+                    phx-click={JS.navigate(~p"/admin/anomalies/#{r.stream.id}")}
+                  >
+                    <td class="whitespace-nowrap">
+                      <.time at={r.finding.from} /> – <.time at={r.finding.to} fmt="time" />
+                    </td>
+                    <td class="whitespace-nowrap">
+                      <.link
+                        navigate={~p"/admin/anomalies/#{r.stream.id}"}
+                        class="font-medium hover:underline"
+                      >
+                        {r.channel.slug}
+                      </.link>
+                      <span :if={is_nil(r.stream.ended_at)} class="live-pill">{gettext("live")}</span>
+                      <.status_pill :if={r.stream.excluded?}>{gettext("excluded")}</.status_pill>
+                      <div class="text-muted text-xs">
+                        {gettext("stream of")} <.time at={r.stream.started_at} />
+                      </div>
+                    </td>
+                    <td class="whitespace-nowrap">
+                      <.status_pill tone={:warn}>{label(r.finding.kind)}</.status_pill>
+                    </td>
+                    <td class="min-w-80 text-sm">{describe(r.finding)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <.empty_state
+              :if={recent.findings == []}
+              icon="hero-check-circle"
+              title={gettext("Nothing stood out in the channels' latest streams.")}
+            />
+          </.async_result>
         </.panel>
       </div>
     </Layouts.admin>

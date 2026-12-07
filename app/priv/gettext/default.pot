@@ -95,7 +95,7 @@ msgstr ""
 msgid "Actions"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:314
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:335
 #: lib/kick_tracker_web/live/channel_live.ex:308
 #: lib/kick_tracker_web/live/stream_live.ex:284
 #, elixir-autogen, elixir-format
@@ -312,7 +312,7 @@ msgstr ""
 msgid "Categories"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:320
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:341
 #: lib/kick_tracker_web/live/channel_live.ex:523
 #: lib/kick_tracker_web/live/channel_live.ex:592
 #: lib/kick_tracker_web/live/channel_live.ex:773
@@ -329,7 +329,7 @@ msgid "Change password"
 msgstr ""
 
 #: lib/kick_tracker_web/controllers/about_html/search.html.heex:6
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:176
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:196
 #: lib/kick_tracker_web/live/admin/channels_live.ex:300
 #: lib/kick_tracker_web/live/admin/chat_log_live.ex:820
 #: lib/kick_tracker_web/live/admin/health_live.ex:256
@@ -925,7 +925,7 @@ msgstr ""
 msgid "Messages"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:313
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:334
 #: lib/kick_tracker_web/live/stream_live.ex:283
 #, elixir-autogen, elixir-format
 msgid "Messages / min"
@@ -1520,7 +1520,7 @@ msgstr ""
 msgid "Timezone (for daily and weekday figures)"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:319
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:340
 #: lib/kick_tracker_web/live/stream_live.ex:293
 #, elixir-autogen, elixir-format
 msgid "Title"
@@ -1622,7 +1622,7 @@ msgstr ""
 msgid "Viewer poll"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:312
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:333
 #: lib/kick_tracker_web/live/channel_live.ex:471
 #: lib/kick_tracker_web/live/compare_live.ex:110
 #: lib/kick_tracker_web/live/stream_live.ex:282
@@ -1665,7 +1665,7 @@ msgstr ""
 msgid "What we store"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:176
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:196
 #: lib/kick_tracker_web/live/admin/audit_live.ex:55
 #: lib/kick_tracker_web/live/admin/transfer_live.ex:399
 #, elixir-autogen, elixir-format
@@ -1798,7 +1798,7 @@ msgstr ""
 msgid "estimate"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:199
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:219
 #: lib/kick_tracker_web/live/admin/data_live.ex:210
 #: lib/kick_tracker_web/live/channel_live.ex:976
 #, elixir-autogen, elixir-format
@@ -1815,7 +1815,7 @@ msgstr ""
 msgid "failing"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:315
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:336
 #: lib/kick_tracker_web/live/stream_live.ex:288
 #, elixir-autogen, elixir-format
 msgid "flagged reading, not counted as a peak"
@@ -1843,7 +1843,7 @@ msgstr ""
 msgid "last"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:198
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:218
 #: lib/kick_tracker_web/live/admin/channels_live.ex:215
 #: lib/kick_tracker_web/live/admin/channels_live.ex:315
 #: lib/kick_tracker_web/live/admin/health_live.ex:278
@@ -2628,12 +2628,12 @@ msgstr ""
 msgid "%{before} → %{after} viewers within 5 minutes"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:291
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:312
 #, elixir-autogen, elixir-format
 msgid "%{e} chatters per minute per 100 viewers, against %{usual} on the channel's %{n} earlier streams (median)."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:146
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:154
 #, elixir-autogen, elixir-format
 msgid "%{judged} of %{readings} viewer readings had chat coverage."
 msgstr ""
@@ -2643,7 +2643,7 @@ msgstr ""
 msgid "%{n} of %{all} selected"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:300
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:321
 #, elixir-autogen, elixir-format
 msgid "%{rate} follows per 1 000 hours watched (%{follows} follows over %{hours} hours), against %{usual} on the channel's %{n} earlier streams (median)."
 msgstr ""
@@ -2730,7 +2730,7 @@ msgstr ""
 msgid "A request usually names a Kick username; the id is what stays the same when they rename."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:271
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:292
 #, elixir-autogen, elixir-format
 msgid "About %{level} viewers, changing by a typical %{noise} between readings (this channel usually: %{usual}); %{unchanged} of readings repeated the one before exactly."
 msgstr ""
@@ -2765,14 +2765,14 @@ msgstr ""
 msgid "All actions"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:77
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:85
 #, elixir-autogen, elixir-format
 msgid "All anomalies"
 msgstr ""
 
 #: lib/kick_tracker_web/components/layouts.ex:214
 #: lib/kick_tracker_web/live/admin/anomalies_live.ex:25
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:161
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:169
 #, elixir-autogen, elixir-format
 msgid "Anomalies"
 msgstr ""
@@ -2844,7 +2844,7 @@ msgstr ""
 msgid "Chat logging is not turned on for any channel."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:124
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:132
 #, elixir-autogen, elixir-format
 msgid "Chatters per minute per 100 viewers"
 msgstr ""
@@ -2939,7 +2939,7 @@ msgstr ""
 msgid "Drop an export here, or choose a .zip"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:236
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:257
 #, elixir-autogen, elixir-format
 msgid "Drop without chat"
 msgstr ""
@@ -2989,7 +2989,7 @@ msgstr ""
 msgid "Export CSV"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:240
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:261
 #, elixir-autogen, elixir-format
 msgid "Few follows for the hours watched"
 msgstr ""
@@ -3004,28 +3004,28 @@ msgstr ""
 msgid "Find what we hold about a Kick user and delete what identifies them. Counts they contributed to stay, without them. Searches are audited without what was searched for."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:177
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:197
 #, elixir-autogen, elixir-format
 msgid "Finding"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:98
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:171
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:106
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:179
 #, elixir-autogen, elixir-format
 msgid "Findings"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:134
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:142
 #, elixir-autogen, elixir-format
 msgid "First readings, share of the level after 15 minutes"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:237
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:258
 #, elixir-autogen, elixir-format
 msgid "Flat viewer count"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:139
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:147
 #, elixir-autogen, elixir-format
 msgid "Follows per 1 000 hours watched"
 msgstr ""
@@ -3035,7 +3035,7 @@ msgstr ""
 msgid "Fri"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:238
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:259
 #, elixir-autogen, elixir-format
 msgid "Full audience at the start"
 msgstr ""
@@ -3091,7 +3091,7 @@ msgstr ""
 msgid "Invitation link"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:235
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:256
 #, elixir-autogen, elixir-format
 msgid "Jump without chat"
 msgstr ""
@@ -3121,7 +3121,7 @@ msgstr ""
 msgid "Lists of channels. Public groups get their own leaderboard on the home page and a shortcut on the compare page."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:239
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:260
 #, elixir-autogen, elixir-format
 msgid "Little chat for the viewers"
 msgstr ""
@@ -3191,7 +3191,7 @@ msgstr ""
 msgid "Missing"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:163
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:171
 #, elixir-autogen, elixir-format
 msgid "Moments where a stream's viewers, chat or follows didn't behave like the channel's usual ones, most recent first."
 msgstr ""
@@ -3313,12 +3313,12 @@ msgstr ""
 msgid "Nothing logged yet."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:215
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:235
 #, elixir-autogen, elixir-format
 msgid "Nothing stood out in the channels' latest streams."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:100
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:108
 #, elixir-autogen, elixir-format
 msgid "Nothing stood out in what we observed."
 msgstr ""
@@ -3478,7 +3478,7 @@ msgstr ""
 msgid "Signed in with a password and an authenticator code."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:227
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:248
 #, elixir-autogen, elixir-format
 msgid "Signs for review, not proof: a front-page placement, a followers-only chat or a watch party can look the same. A stream is compared with the channel's own earlier streams, and only where we were collecting. Admin only; nothing here is public."
 msgstr ""
@@ -3503,7 +3503,7 @@ msgstr ""
 msgid "Sun"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:281
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:302
 #, elixir-autogen, elixir-format
 msgid "The first readings were %{first} viewers, %{share} of the %{settled} the stream settled at after its first 15 minutes (this channel usually: %{usual}), with no incoming host."
 msgstr ""
@@ -3518,12 +3518,12 @@ msgstr ""
 msgid "This channel's messages"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:117
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:125
 #, elixir-autogen, elixir-format
 msgid "This stream"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:113
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:121
 #, elixir-autogen, elixir-format
 msgid "This stream against the channel's usual"
 msgstr ""
@@ -3594,7 +3594,7 @@ msgstr ""
 msgid "Type or pick a slug"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:129
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:137
 #, elixir-autogen, elixir-format
 msgid "Typical change between readings"
 msgstr ""
@@ -3604,22 +3604,22 @@ msgstr ""
 msgid "Unknown username"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:118
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:126
 #, elixir-autogen, elixir-format
 msgid "Usual (median of %{n} earlier streams)"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:95
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:103
 #, elixir-autogen, elixir-format
 msgid "Viewers and chat, findings shaded"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:251
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:272
 #, elixir-autogen, elixir-format
 msgid "Viewers went from %{before} to %{after} while chatters per minute went from %{cb} to %{ca}. No incoming host was seen near it."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:261
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:282
 #, elixir-autogen, elixir-format
 msgid "Viewers went from %{before} to %{after} while chatters per minute went from %{cb} to %{ca}. No outgoing host was seen near it."
 msgstr ""
@@ -3664,7 +3664,7 @@ msgstr ""
 msgid "What this site shows about people in an audience: a stream's top chatters and supporters, by Kick username, with how many messages, subscriptions, gifts or Kicks. Nothing else about a person is published."
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:178
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:198
 #, elixir-autogen, elixir-format
 msgid "What was seen"
 msgstr ""
@@ -3754,7 +3754,7 @@ msgstr ""
 msgid "missing"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:246
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:267
 #, elixir-autogen, elixir-format
 msgid "nothing found"
 msgstr ""
@@ -3764,7 +3764,7 @@ msgstr ""
 msgid "oldest %{ago}"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:247
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:268
 #, elixir-autogen, elixir-format
 msgid "one kind of finding"
 msgstr ""
@@ -3774,12 +3774,12 @@ msgstr ""
 msgid "private"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:248
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:269
 #, elixir-autogen, elixir-format
 msgid "several kinds of findings"
 msgstr ""
 
-#: lib/kick_tracker_web/live/admin/anomalies_live.ex:201
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:221
 #, elixir-autogen, elixir-format
 msgid "stream of"
 msgstr ""
@@ -4166,4 +4166,14 @@ msgstr ""
 #: lib/kick_tracker_web/controllers/about_html/privacy.html.heex:55
 #, elixir-autogen, elixir-format
 msgid "Our data API"
+msgstr ""
+
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:184
+#, elixir-autogen, elixir-format
+msgid "Checking streams…"
+msgstr ""
+
+#: lib/kick_tracker_web/live/admin/anomalies_live.ex:189
+#, elixir-autogen, elixir-format
+msgid "Could not load anomalies. Try refreshing the page."
 msgstr ""

@@ -140,6 +140,10 @@ defmodule KickTracker.Metrics.Anomalies do
   @spec profile(input()) :: profile()
   def profile(input) do
     readings = readings(input)
+    build_profile(input, readings, readings |> runs() |> flat_windows())
+  end
+
+  defp build_profile(input, readings, flat_windows) do
     judged = Enum.filter(readings, & &1.c)
     settled = settled(readings, input)
 
@@ -148,7 +152,7 @@ defmodule KickTracker.Metrics.Anomalies do
       judged: length(judged),
       settled_viewers: settled,
       engagement: engagement(judged),
-      noise: readings |> runs() |> flat_windows() |> Enum.map(& &1.noise) |> median(),
+      noise: flat_windows |> Enum.map(& &1.noise) |> median(),
       follows_per_khw: follows_per_khw(input),
       start_share: start_share(readings, input, settled)
     }
@@ -169,18 +173,26 @@ defmodule KickTracker.Metrics.Anomalies do
 
   @doc "The stream's findings, oldest first. `baseline` may be nil."
   @spec findings(input(), baseline() | nil) :: [finding()]
-  def findings(input, baseline) do
+  def findings(input, baseline), do: input |> analyze(baseline) |> elem(1)
+
+  @doc "One stream's profile and findings together, avoiding duplicate work."
+  @spec analyze(input(), baseline() | nil) :: {profile(), [finding()]}
+  def analyze(input, baseline) do
     baseline = baseline || baseline([])
     readings = readings(input)
     runs = runs(readings)
-    profile = profile(input)
+    flat_windows = flat_windows(runs)
+    profile = build_profile(input, readings, flat_windows)
 
-    (steps(runs, input) ++
-       plateaus(runs, baseline) ++
-       cold_start(readings, input, profile, baseline) ++
-       low_engagement(readings, profile, baseline) ++
-       low_follows(input, profile, baseline))
-    |> Enum.sort_by(& &1.from, DateTime)
+    findings =
+      (steps(runs, input) ++
+         plateaus_from_windows(flat_windows, baseline) ++
+         cold_start(readings, input, profile, baseline) ++
+         low_engagement(readings, profile, baseline) ++
+         low_follows(input, profile, baseline))
+      |> Enum.sort_by(& &1.from, DateTime)
+
+    {profile, findings}
   end
 
   @doc """
@@ -199,26 +211,40 @@ defmodule KickTracker.Metrics.Anomalies do
   ## Readings
 
   # The stream's readings, oldest first, each with the chatters of its
-  # minute, or nil where chat wasn't covered.
+  # minute, or nil where chat wasn't covered. Walks readings and gaps in
+  # one pass (`O(N + G)`).
   defp readings(input) do
+    gaps =
+      input.chat_gaps
+      |> Enum.map(fn {from, to} ->
+        {DateTime.to_unix(from, :microsecond), DateTime.to_unix(to, :microsecond)}
+      end)
+      |> Enum.sort()
+
     input.viewers
     |> Enum.uniq_by(&elem(&1, 0))
     |> Enum.sort_by(&elem(&1, 0), DateTime)
-    |> Enum.map(fn {at, v} ->
+    |> Enum.map_reduce(gaps, fn {at, v}, remaining_gaps ->
       minute = div(DateTime.to_unix(at), 60) * 60
-      c = if covered?(minute, input.chat_gaps), do: Map.get(input.chat, minute, 0)
-      %{at: at, v: v, c: c}
+      middle_us = (minute + 30) * 1_000_000
+      remaining_gaps = drop_passed_gaps(remaining_gaps, middle_us)
+
+      c =
+        if not in_head_gap?(remaining_gaps, middle_us),
+          do: Map.get(input.chat, minute, 0)
+
+      {%{at: at, v: v, c: c}, remaining_gaps}
     end)
+    |> elem(0)
   end
 
-  # A minute counts as covered when its middle isn't in a gap.
-  defp covered?(minute, gaps) do
-    middle = DateTime.from_unix!(minute + 30)
+  defp drop_passed_gaps([{_from, to} | rest], middle_us) when to <= middle_us,
+    do: drop_passed_gaps(rest, middle_us)
 
-    not Enum.any?(gaps, fn {from, to} ->
-      DateTime.compare(middle, from) != :lt and DateTime.compare(middle, to) == :lt
-    end)
-  end
+  defp drop_passed_gaps(gaps, _middle_us), do: gaps
+
+  defp in_head_gap?([{from, to} | _], middle_us), do: middle_us >= from and middle_us < to
+  defp in_head_gap?([], _middle_us), do: false
 
   # Stretches of readings with no gap longer than `@max_gap_s`.
   defp runs([]), do: []
@@ -418,14 +444,14 @@ defmodule KickTracker.Metrics.Anomalies do
     }
   end
 
-  defp plateaus(runs, baseline) do
+  defp plateaus_from_windows(windows, baseline) do
     threshold =
       case baseline.noise do
         nil -> @flat_floor
         usual -> usual |> Kernel.*(@flat_share) |> min(@flat_max) |> max(@flat_floor)
       end
 
-    flat = runs |> flat_windows() |> Enum.filter(&(&1.noise <= threshold))
+    flat = Enum.filter(windows, &(&1.noise <= threshold))
 
     # Overlapping flat windows (they come in order) make one stretch.
     flat
