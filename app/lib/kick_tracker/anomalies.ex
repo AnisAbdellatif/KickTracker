@@ -30,11 +30,15 @@ defmodule KickTracker.Anomalies do
   @doc "A channel's latest `limit` streams with their findings, newest first."
   @spec channel_streams(Channel.t(), pos_integer()) :: [result()]
   def channel_streams(%Channel{} = channel, limit \\ 30) do
-    channel
-    |> Reports.streams(limit: limit + @baseline_streams)
-    |> Enum.reverse()
-    |> evaluate(channel)
-    |> Enum.take(-limit)
+    streams =
+      channel
+      |> streams_for(limit: limit + @baseline_streams)
+      |> Enum.reverse()
+
+    skip = max(length(streams) - limit, 0)
+
+    streams
+    |> evaluate(channel, skip)
     |> Enum.reverse()
   end
 
@@ -49,7 +53,15 @@ defmodule KickTracker.Anomalies do
           live?: boolean()
         }
   def recent(channels, per_channel \\ 20) do
-    results = for c <- channels, r <- channel_streams(c, per_channel), do: {c, r}
+    results =
+      channels
+      |> Task.async_stream(
+        fn c -> {c, channel_streams(c, per_channel)} end,
+        max_concurrency: min(4, System.schedulers_online()),
+        timeout: :infinity,
+        ordered: false
+      )
+      |> Enum.flat_map(fn {:ok, {c, rs}} -> Enum.map(rs, &{c, &1}) end)
 
     %{
       findings:
@@ -64,13 +76,18 @@ defmodule KickTracker.Anomalies do
   def stream(%Channel{} = channel, stream_id) do
     case Reports.stream(stream_id) do
       %{channel_id: id, merged_into: nil} = stream when id == channel.id ->
-        channel
-        |> Reports.streams(
-          to: DateTime.add(stream.started_at, 1),
-          limit: @baseline_streams + 1
-        )
-        |> Enum.reverse()
-        |> evaluate(channel)
+        streams =
+          channel
+          |> streams_for(
+            to: DateTime.add(stream.started_at, 1),
+            limit: @baseline_streams + 1
+          )
+          |> Enum.reverse()
+
+        skip = Enum.find_index(streams, &(&1.id == stream_id)) || 0
+
+        streams
+        |> evaluate(channel, skip)
         |> Enum.find(&(&1.stream.id == stream_id))
 
       _ ->
@@ -79,26 +96,34 @@ defmodule KickTracker.Anomalies do
   end
 
   # Streams oldest first: each one's result, with the baseline of the
-  # streams before it.
-  defp evaluate([], _channel), do: []
+  # streams before it. Baseline-only streams (before `skip_findings`) only
+  # need their profile.
+  defp evaluate([], _channel, _skip_findings), do: []
 
-  defp evaluate(streams, channel) do
+  defp evaluate(streams, channel, skip_findings) do
     inputs = inputs(channel, streams)
 
     streams
     |> Enum.zip(inputs)
-    |> Enum.map_reduce([], fn {stream, input}, earlier ->
-      profile = Rules.profile(input)
-      baseline = Rules.baseline(Enum.take(earlier, @baseline_streams))
-      findings = Rules.findings(input, baseline)
+    |> Enum.with_index()
+    |> Enum.map_reduce([], fn {{stream, input}, idx}, earlier ->
+      {result, profile} =
+        if idx < skip_findings do
+          {nil, Rules.profile(input)}
+        else
+          baseline = Rules.baseline(Enum.take(earlier, @baseline_streams))
+          {profile, findings} = Rules.analyze(input, baseline)
 
-      result = %{
-        stream: stream,
-        profile: profile,
-        baseline: baseline,
-        findings: findings,
-        level: Rules.level(findings)
-      }
+          result = %{
+            stream: stream,
+            profile: profile,
+            baseline: baseline,
+            findings: findings,
+            level: Rules.level(findings)
+          }
+
+          {result, profile}
+        end
 
       # Only ended, representative streams make the baseline.
       earlier =
@@ -107,13 +132,58 @@ defmodule KickTracker.Anomalies do
       {result, earlier}
     end)
     |> elem(0)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  # Only the stream fields `Anomalies` reads, skipping `Reports.streams`'s
+  # per-stream category scan over `viewer_samples`.
+  defp streams_for(%Channel{id: id}, opts) do
+    to = opts[:to] || DateTime.add(DateTime.utc_now(), 1, :day)
+    limit = opts[:limit] || 500
+
+    Repo.query!(
+      """
+      SELECT s.id, s.started_at,
+             CASE WHEN s.ended_at IS NULL OR mg.open THEN NULL ELSE greatest(s.ended_at, mg.last_end) END,
+             st.hours_watched, st.follows,
+             (s.id IN (SELECT stream_id FROM excluded_streams))
+      FROM streams s
+      LEFT JOIN stream_stats st ON st.stream_id = s.id
+      LEFT JOIN LATERAL (
+        SELECT max(os.ended_at) AS last_end, bool_or(os.ended_at IS NULL) AS open
+        FROM merge_groups g JOIN streams os ON os.id = g.stream_id WHERE g.root_id = s.id
+      ) mg ON true
+      WHERE s.channel_id = $1 AND s.started_at < $2
+        AND s.id NOT IN (SELECT other_stream_id FROM merged_streams)
+      ORDER BY s.started_at DESC
+      LIMIT $3
+      """,
+      [id, to, limit]
+    ).rows
+    |> Enum.map(fn [sid, started, ended, hw, follows, excluded] ->
+      %{
+        id: sid,
+        started_at: started,
+        ended_at: ended,
+        hours_watched: hw,
+        follows: follows,
+        excluded?: excluded
+      }
+    end)
   end
 
   # What the rules read, for each stream, from a few queries over the
   # whole range.
   defp inputs(channel, streams) do
+    now = DateTime.utc_now()
     from = hd(streams).started_at
-    to = DateTime.add(List.last(streams).ended_at || DateTime.utc_now(), 60)
+
+    to =
+      streams
+      |> Enum.map(&(&1.ended_at || now))
+      |> Enum.max(DateTime)
+      |> DateTime.add(60)
+
     ids = Enum.map(streams, & &1.id)
     samples = samples(channel.id, ids, from, to)
     chat = chat(channel.id, from, to)

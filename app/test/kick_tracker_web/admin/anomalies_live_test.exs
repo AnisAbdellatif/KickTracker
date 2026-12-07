@@ -73,6 +73,7 @@ defmodule KickTrackerWeb.Admin.AnomaliesLiveTest do
     stream!(other, 4, jump: true)
 
     {:ok, view, _html} = live(conn, ~p"/admin/anomalies")
+    render_async(view)
 
     list = view |> element("#anomalies") |> render()
     # Only the two jumps: the ordinary streams show nothing.
@@ -111,6 +112,29 @@ defmodule KickTrackerWeb.Admin.AnomaliesLiveTest do
     send(view.pid, :refresh)
     render(view)
     refute has_element?(view, "#anomaly-chart[data-refresh]")
+    refute :sys.get_state(view.pid).socket.assigns.refresh_ref
+  end
+
+  test "the index refreshes while any listed stream is live, and stops once it ends", %{
+    conn: conn,
+    target: target
+  } do
+    KickTracker.Repo.query!(
+      "UPDATE streams SET ended_at = NULL, end_source = NULL WHERE id = $1",
+      [target]
+    )
+
+    {:ok, view, _} = live(conn, ~p"/admin/anomalies")
+    render_async(view)
+    assert :sys.get_state(view.pid).socket.assigns.refresh_ref
+
+    KickTracker.Repo.query!(
+      "UPDATE streams SET ended_at = now(), end_source = 'event' WHERE id = $1",
+      [target]
+    )
+
+    send(view.pid, :refresh)
+    render_async(view)
     refute :sys.get_state(view.pid).socket.assigns.refresh_ref
   end
 

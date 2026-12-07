@@ -270,4 +270,17 @@ defmodule KickTracker.Metrics.AnomaliesTest do
       assert Anomalies.profile(input).engagement == nil
     end
   end
+
+  test "analyze/2 matches profile/1 and findings/2 even with unsorted overlapping gaps" do
+    base = organic(120, 1000)
+    viewers = add_from(base, 60, 1500)
+
+    input =
+      input(viewers, chat_of(base),
+        chat_gaps: [{at(70), at(80)}, {at(5), at(20)}, {at(10), at(15)}]
+      )
+
+    assert Anomalies.analyze(input, nil) ==
+             {Anomalies.profile(input), Anomalies.findings(input, nil)}
+  end
 end
