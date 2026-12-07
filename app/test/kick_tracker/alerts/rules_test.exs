@@ -54,6 +54,9 @@ defmodule KickTracker.Alerts.RulesTest do
   end
 
   test "no webhooks while a channel has been live a while" do
+    # Quiet periods up to ~1h happen overnight with no missed events.
+    assert keys(snapshot([channel(live_since: ago(3 * 3600))], last_webhook_at: ago(3600))) == []
+
     s = snapshot([channel(live_since: ago(3600))], last_webhook_at: ago(3 * 3600))
     assert keys(s) == ["no_webhooks"]
     # Offline channels send nothing: no alert.

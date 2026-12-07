@@ -11,7 +11,9 @@ defmodule KickTracker.Alerts.Rules do
   @type problem :: %{key: String.t(), message: String.t()}
 
   @no_reading_s 5 * 60
-  @no_webhooks_s 30 * 60
+  # Quiet streams (especially overnight) regularly go up to ~1h without a
+  # follow, sub, kick or metadata change; chat arrives on the websocket.
+  @no_webhooks_s 2 * 3600
   @live_for_s 20 * 60
   @chat_down_s 10 * 60
   @behind_s 10 * 60
