@@ -48,6 +48,8 @@ config :error_tracker,
   enabled: true,
   # Passwords, TOTP codes and invitation tokens never reach the database.
   filter: KickTracker.ErrorFilter,
+  # Pages that don't exist (404s from crawlers and stale links) aren't errors.
+  ignorer: KickTracker.ErrorIgnorer,
   plugins: [{ErrorTracker.Plugins.Pruner, max_age: :timer.hours(24 * 30)}]
 
 # Nor the logs: any param whose name contains one of these is logged as
