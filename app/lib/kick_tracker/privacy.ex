@@ -65,12 +65,26 @@ defmodule KickTracker.Privacy do
     }
   end
 
+  @doc """
+  Holds, until the caller's transaction ends, the lock a deletion holds
+  while it runs: what checks the removal list and then writes a user's
+  rows (`Workers.Backfill`) takes it first, so a deletion can't come in
+  between.
+  """
+  @spec lock!() :: :ok
+  def lock! do
+    Repo.query!("SELECT pg_advisory_xact_lock(4243, 2)")
+    :ok
+  end
+
   @doc "Removes what identifies a Kick user (see the module doc). Returns what changed."
   @spec delete(integer()) :: map()
   def delete(user_id) when is_integer(user_id) do
     {:ok, result} =
       Repo.transaction(
         fn ->
+          lock!()
+
           %{num_rows: minutes} =
             Repo.query!("DELETE FROM chat_minute_users WHERE user_id = $1", [user_id])
 
