@@ -206,6 +206,11 @@ defmodule KickTracker.Alerts do
         journal_depth: journal["depth"] || 0,
         journal_oldest_at: parse_time(journal["oldest_at"]),
         journal_buried: journal["buried"] || 0,
+        # The shadow's row (§10.5): failed backfill passes in a row, since
+        # when, and since when a journal has held passes back.
+        backfill_failed_passes: get_in(status, ["last_backfill", "failed_passes"]) || 0,
+        backfill_failing_since: parse_time(get_in(status, ["last_backfill", "failing_since"])),
+        backfill_blocked_since: parse_time(get_in(status, ["last_backfill", "blocked_since"])),
         # Unknown for a collector whose image predates BUILD_SHA.
         build: status["build"],
         quarantined:

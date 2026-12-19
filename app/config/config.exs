@@ -20,7 +20,10 @@ config :kick_tracker, Oban,
     kick: [limit: 5, paused: true],
     followers: [limit: 2, paused: true],
     alerts: [limit: 1, paused: true],
-    transfers: [limit: 1, paused: true]
+    transfers: [limit: 1, paused: true],
+    # The backfill's rollup jobs (Workers.Backfill), away from `kick`: a
+    # build from before they named their channel doesn't run this queue.
+    backfill: [limit: 1, paused: true]
   ],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 7 * 24 * 3600},
@@ -48,6 +51,8 @@ config :error_tracker,
   enabled: true,
   # Passwords, TOTP codes and invitation tokens never reach the database.
   filter: KickTracker.ErrorFilter,
+  # Pages that don't exist (404s from crawlers and stale links) aren't errors.
+  ignorer: KickTracker.ErrorIgnorer,
   plugins: [{ErrorTracker.Plugins.Pruner, max_age: :timer.hours(24 * 30)}]
 
 # Nor the logs: any param whose name contains one of these is logged as

@@ -1,56 +1,286 @@
 defmodule KickTracker.Collector.BackfillPlanTest do
-  @moduledoc "Which ranges the shadow fills: what it covered and we didn't, and nothing else."
+  @moduledoc """
+  What the shadow may fill, pure: our holes from our own periods only,
+  inside what the shadow vouches for and settled, with claims no larger
+  than the readings copied with them.
+  """
 
   use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias KickTracker.Collector.BackfillPlan
 
-  @t0 ~U[2026-09-01 12:00:00Z]
-  defp t(s), do: DateTime.add(@t0, s)
+  @t0 ~U[2026-09-01 23:00:00.000000Z]
+  @ms 1_000
+  # Seconds (float allowed) from @t0, to the microsecond.
+  defp t(s), do: DateTime.add(@t0, round(s * 1_000_000), :microsecond)
   defp r(a, b), do: {t(a), t(b)}
+  defp us(%DateTime{} = d), do: DateTime.to_unix(d, :microsecond)
+  # The readings to copy, nothing imported yet.
+  defp copied(p, times, have \\ []), do: elem(BackfillPlan.readings(p, times, have, []), 0)
 
-  test "an outage we had and the shadow didn't is filled; a late poll isn't" do
-    window = r(0, 3600)
-    # We polled until 600, then nothing until 1500 (a VPS outage), and a
-    # poll 70s late at 2000.
-    ours = [r(0, 600), r(1500, 1930), r(2000, 3600)]
-    shadow = [r(0, 3600)]
-
-    assert BackfillPlan.fill(window, ours, shadow, 60, 60) == [r(660, 1500)]
+  defp plan(native, shadow, pad, now, opts \\ []) do
+    BackfillPlan.plan(native, shadow, pad,
+      from: Keyword.get(opts, :from, t(-86_400)),
+      now: now,
+      settle_s: Keyword.get(opts, :settle_s, 120),
+      horizon: Keyword.get(opts, :horizon),
+      bound: Keyword.get(opts, :bound)
+    )
   end
 
-  test "nothing is filled where the shadow wasn't collecting either" do
-    ours = [r(0, 600)]
-    shadow = [r(0, 300), r(2000, 2400)]
-    assert BackfillPlan.fill(r(0, 3600), ours, shadow, 60, 60) == [r(2000, 2460)]
+  describe "the incident: our hole [23:06:00.00, 23:09:00.46)" do
+    # We polled until 23:05:00 (vouching to 23:06:00) and again from
+    # 23:09:00.46; the shadow polled all along, at :32 of each minute.
+    setup do
+      %{native: [r(-3600, 300), r(540.46, 1200)], shadow: [r(-3600, 1200)]}
+    end
+
+    test "a pass at 23:10:00.75 copies only what is settled, and the next one the rest", ctx do
+      samples = [t(392), t(452), t(512)]
+      first = plan(ctx.native, ctx.shadow, 60, t(600.75))
+      # Settled up to 23:08:00.75: one reading's claim fits, the next one's doesn't yet.
+      assert BackfillPlan.ranges(first) == [r(360, 480.75)]
+      assert BackfillPlan.readings(first, samples, [], []) == {[t(392)], [t(392)]}
+      assert BackfillPlan.offline(first, [], [], []) == []
+
+      # The next pass looks at the original hole again, not at what is left of it.
+      second = plan(ctx.native, ctx.shadow, 60, t(900.75))
+      assert BackfillPlan.ranges(second) == [r(360, 540.46)]
+
+      assert BackfillPlan.readings(second, samples, [t(392)], [r(392, 392)]) ==
+               {[t(452), t(512)], [t(452), t(512)]}
+
+      # Offline, the hole is recorded as one period vouching for it.
+      assert BackfillPlan.offline(second, [], [], []) == [r(360, 480.46)]
+      # Live, what is left between the readings is shorter than a cadence.
+      assert BackfillPlan.offline(second, [r(392, 392), r(452, 452), r(512, 512)], [], []) == []
+    end
   end
 
-  test "the window bounds it" do
-    assert BackfillPlan.fill(r(100, 200), [], [r(0, 3600)], 60, 10) == [r(100, 200)]
+  test "a prefix filled earlier leaves the rest of the hole to the next pass, whatever its length" do
+    # Imported rows take no part: the hole is the one our own periods leave.
+    for pad <- [60, 300, 900], left <- [pad - 0.3, 1, 0.000001] do
+      native = [r(-3600, 0), r(2 * pad + 1000, 5000)]
+      hole_end = 2 * pad + 1000
+      late = hole_end - left
+      p = plan(native, [r(-3600, 5000)], pad, t(hole_end + 200))
+      assert [%{from: from, to: to}] = p.holes
+      assert {from, to} == {us(t(pad)), us(t(hole_end))}
+
+      assert BackfillPlan.readings(p, [t(pad), t(late)], [t(pad)], [r(pad, pad)]) ==
+               {[t(late)], [t(late)]}
+    end
   end
 
-  property "fills are inside the shadow's coverage and outside ours" do
-    ranges =
+  test "an open hole is a candidate only once our last mark plus one cadence is settled" do
+    for pad <- [60, 300, 900], {offset_ms, ranges?} <- [{-1, true}, {0, false}, {1, false}] do
+      now = t(10_000)
+      # Our last mark L, with L + pad = now - settle + offset.
+      last = DateTime.add(t(10_000 - 120 - pad), offset_ms, :millisecond)
+      p = plan([{t(0), last}], [r(0, 10_000)], pad, now)
+      assert BackfillPlan.ranges(p) != [] == ranges?
+
+      if ranges?, do: assert(BackfillPlan.ranges(p) == [{DateTime.add(last, pad), t(9880)}])
+    end
+  end
+
+  test "the journal's oldest pending write moves the cutoff; unavailable, open holes wait" do
+    native = [r(0, 100), r(400, 500)]
+    shadow = [r(0, 3000)]
+    # Pending since 1000: settled up to 880.
+    p = plan(native, shadow, 60, t(3000), horizon: t(1000))
+    assert BackfillPlan.ranges(p) == [r(160, 400), r(560, 880)]
+
+    # Unavailable: the closed hole is ours to judge (the period closing it
+    # was written), the open one isn't.
+    p = plan(native, shadow, 60, t(3000), horizon: :unavailable)
+    assert BackfillPlan.ranges(p) == [r(160, 280)]
+  end
+
+  test "the other collectors' journals cap every cutoff, closed holes too" do
+    native = [r(0, 100), r(400, 500)]
+    shadow = [r(0, 3000)]
+    p = plan(native, shadow, 60, t(3000), bound: t(300))
+    assert BackfillPlan.ranges(p) == [r(160, 180)]
+    p = plan(native, shadow, 60, t(3000), horizon: :unavailable, bound: t(300))
+    assert BackfillPlan.ranges(p) == [r(160, 180)]
+    assert BackfillPlan.ranges(plan(native, shadow, 60, t(3000), bound: t(0))) == []
+  end
+
+  test "nothing is a candidate where the shadow wasn't collecting either" do
+    p = plan([r(0, 600)], [r(0, 300), r(2000, 2400)], 60, t(5000))
+    assert BackfillPlan.ranges(p) == [r(2000, 2460)]
+  end
+
+  test "lookback clipping inside an older hole keeps the hole's real start" do
+    native = [r(-7200, -3600), r(600, 900)]
+    p = plan(native, [r(-7200, 900)], 60, t(2000), from: t(0))
+    assert [%{from: from, to: to, ranges: [{a, b}]}] = p.holes
+    assert {from, to, a, b} == {us(t(-3540)), us(t(600)), us(t(0)), us(t(600))}
+    # Offline: recorded from the lookback start, as far as we can see.
+    assert BackfillPlan.offline(p, [], [], []) == [r(0, 540)]
+  end
+
+  describe "a claim is no larger than its reading" do
+    test "a short jitter hole with no shadow reading in it copies nothing" do
+      # A poll 3 s late: a 3 s hole; the shadow's reading is before it.
+      p = plan([r(0, 60), r(123, 600)], [r(0, 600)], 60, t(1000))
+      assert BackfillPlan.ranges(p) == [r(120, 123)]
+      assert copied(p, [t(90), t(150)]) == []
+    end
+
+    test "a reading inside the hole is copied, its claim from its own time" do
+      p = plan([r(0, 60), r(123, 600)], [r(0, 600)], 60, t(1000))
+      assert copied(p, [t(121.5)]) == [t(121.5)]
+    end
+
+    test "a reading whose claim runs past what the shadow vouches for waits" do
+      # The shadow's coverage stops at 200 (vouching to 260): a reading at
+      # 230 claims [230, 290), 30 s of it unvouched.
+      p = plan([r(0, 60)], [r(0, 200)], 60, t(2000))
+      assert copied(p, [t(150), t(230)]) == [t(150)]
+    end
+
+    for {pad, settle} <- [{60, 120}, {300, 120}, {900, 120}] do
+      test "a reading just before we resumed (cadence #{pad}s) waits for its own settling" do
+        pad = unquote(pad)
+        settle = unquote(settle)
+        # We resumed at 1000; the shadow's reading at 998.8 claims [998.8, 1000).
+        native = [r(0, 10), r(1000, 5000)]
+        reading = t(998.8)
+        early = plan(native, [r(0, 5000)], pad, t(1000 + settle - 1), settle_s: settle)
+        assert copied(early, [reading]) == []
+        late = plan(native, [r(0, 5000)], pad, t(1000 + settle), settle_s: settle)
+        assert copied(late, [reading]) == [reading]
+      end
+    end
+  end
+
+  describe "readings" do
+    test "one copied by a pass that died before recording it is recorded, not copied" do
+      p = plan([r(-600, 0), r(360, 1000)], [r(-600, 1000)], 60, t(2000))
+      assert BackfillPlan.readings(p, [t(120)], [t(120)], []) == {[], [t(120)]}
+      assert BackfillPlan.readings(p, [t(120)], [t(120)], [r(120, 120)]) == {[], []}
+    end
+
+    test "inside a range the first backfill imported, our own poll wins over the shadow's" do
+      # [60, 360) imported, then extended over our polls at 240, 300, 360.
+      p = plan([r(-600, 0), r(420, 1000)], [r(-600, 1000)], 60, t(2000))
+      shadow = for x <- 5..485//60, do: t(x)
+      have = for x <- [65, 125, 240, 300, 360], do: t(x)
+      assert BackfillPlan.readings(p, shadow, have, [r(60, 360)]) == {[t(185)], []}
+      # Outside such a range, nearness means nothing.
+      assert BackfillPlan.readings(p, [t(245)], [t(240)], []) == {[t(245)], [t(245)]}
+    end
+
+    test "a reading whose claim runs past imported periods is recorded, though its time is covered" do
+      p = plan([r(-600, 0), r(400, 1000)], [r(-600, 1000)], 60, t(2000))
+      # 60 is imported (vouching to 120); 119's claim runs to 179.
+      assert BackfillPlan.readings(p, [t(60), t(119)], [t(60)], [r(60, 60)]) ==
+               {[t(119)], [t(119)]}
+
+      # Wholly vouched for: nothing to record.
+      assert BackfillPlan.readings(p, [t(119)], [t(119)], [r(60, 119)]) == {[], []}
+    end
+
+    test "nearness is the same poll only for the same stream" do
+      p = plan([r(-600, 0), r(420, 1000)], [r(-600, 1000)], 60, t(2000))
+      # Ours at 240 of stream 1; the shadow's at 260 of stream 2.
+      # Copied; the imported period already vouches for its claim.
+      assert BackfillPlan.readings(p, [{t(260), 2}], [{t(240), 1}], [r(60, 360)]) ==
+               {[t(260)], []}
+
+      assert BackfillPlan.readings(p, [{t(260), 1}], [{t(240), 1}], [r(60, 360)]) == {[], []}
+    end
+  end
+
+  describe "offline" do
+    test "less the shadow's streams; a piece shorter than a cadence only at the hole's end" do
+      p = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(2000))
+      assert BackfillPlan.offline(p, [], [r(100, 200)], []) == [r(200, 540)]
+      assert BackfillPlan.offline(p, [], [{t(300), nil}], []) == [r(60, 240)]
+      assert BackfillPlan.offline(p, [], [r(100, 570)], []) == [r(570, 570)]
+      assert BackfillPlan.offline(p, [r(60, 480)], [], []) == [r(540, 540)]
+      assert BackfillPlan.offline(p, [r(60, 540)], [], []) == []
+    end
+
+    test "less the cadence after each of the shadow's readings, copied or not" do
+      p = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(2000))
+      # A stream the shadow ended on a poll ends at its last reading: the
+      # cadence that reading speaks for is not offline.
+      assert BackfillPlan.offline(p, [], [r(90, 120)], [t(120)]) == [r(180, 540)]
+      # A reading in the cadence before the hole speaks for its first seconds.
+      assert BackfillPlan.offline(p, [], [], [t(30)]) == [r(90, 540)]
+      # One past its stream's end (the API lists a stream a few seconds longer).
+      assert BackfillPlan.offline(p, [], [r(100, 200)], [t(205)]) == [r(265, 540)]
+    end
+
+    test "only closed, settled holes" do
+      open = plan([r(-600, 0)], [r(-600, 1000)], 60, t(2000))
+      assert BackfillPlan.offline(open, [], [], []) == []
+      unsettled = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(700))
+      assert BackfillPlan.offline(unsettled, [], [], []) == []
+    end
+  end
+
+  test "reordered, duplicated or overlapping periods plan the same" do
+    native = [r(0, 100), r(400, 500), r(450, 460)]
+    shadow = [r(0, 300), r(200, 3000), r(0, 300)]
+    a = plan(native, shadow, 60, t(5000))
+    b = plan(Enum.shuffle(native ++ native), Enum.reverse(shadow), 60, t(5000))
+    assert a == b
+  end
+
+  test "touching and equal bounds leave no zero-length range" do
+    # Our period vouches exactly up to where the next starts, and the shadow
+    # vouches exactly the hole.
+    p = plan([r(0, 100), r(160, 300), r(420, 500)], [r(300, 360)], 60, t(5000))
+    assert BackfillPlan.ranges(p) == [r(360, 420)]
+  end
+
+  property "ranges are positive, inside our holes and the shadow's coverage" do
+    periods =
       list_of(
-        bind(integer(0..3000), fn a -> map(integer(1..600), fn len -> r(a, a + len) end) end),
+        bind(integer(0..30_000_000), fn a ->
+          map(integer(0..600_000), fn len -> {a, a + len} end)
+        end),
         max_length: 6
       )
 
-    check all(ours <- ranges, shadow <- ranges) do
-      pad = 60
-      fills = BackfillPlan.fill(r(0, 4000), ours, shadow, pad, 1)
+    check all(
+            native <- periods,
+            shadow <- periods,
+            pad <- member_of([60, 300, 900]),
+            now <- integer(0..40_000_000),
+            horizon <- one_of([constant(nil), constant(:unavailable), integer(0..40_000_000)])
+          ) do
+      at = fn ms -> DateTime.add(@t0, ms, :millisecond) end
+      to_dt = fn ps -> for {a, b} <- ps, do: {at.(a), at.(b)} end
+      horizon = if is_integer(horizon), do: at.(horizon), else: horizon
 
-      covered = fn periods, at ->
-        Enum.any?(periods, fn {a, b} ->
-          not DateTime.before?(at, a) and DateTime.before?(at, DateTime.add(b, pad))
-        end)
+      p =
+        BackfillPlan.plan(to_dt.(native), to_dt.(shadow), pad,
+          from: at.(1_000_000),
+          now: at.(now),
+          settle_s: 120,
+          horizon: horizon
+        )
+
+      covered? = fn ps, x ->
+        Enum.any?(ps, fn {a, b} -> a <= x and x < b + pad * @ms end)
       end
 
-      for {a, b} <- fills, s <- [0, DateTime.diff(b, a) - 1] do
-        at = DateTime.add(a, s)
-        assert covered.(shadow, at)
-        refute covered.(ours, at)
+      for {a, b} <- BackfillPlan.ranges(p) do
+        assert DateTime.before?(a, b)
+        assert not DateTime.before?(a, at.(1_000_000))
+        assert DateTime.compare(b, at.(now - 120_000)) != :gt
+
+        for x <- [a, DateTime.add(b, -1, :microsecond)] do
+          ms = DateTime.diff(x, @t0, :microsecond) / 1000
+          refute covered?.(native, ms)
+          assert covered?.(shadow, ms)
+        end
       end
     end
   end

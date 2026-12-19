@@ -175,4 +175,21 @@ defmodule KickTracker.Alerts.RulesTest do
     # A missing shadow is not a missing standby.
     assert keys(snapshot([], collectors: gone)) == ["shadow_down"]
   end
+
+  test "the shadow: three failed backfill passes in a row, or a day held back, is an alert" do
+    shadow = fn attrs ->
+      [collector("a", state: "leader"), collector("shadow", [state: "shadow"] ++ attrs)]
+    end
+
+    assert keys(snapshot([], collectors: shadow.([]))) == []
+    # One failed pass long ago is not three: time alone raises nothing.
+    one = [backfill_failed_passes: 1, backfill_failing_since: ago(1200)]
+    assert keys(snapshot([], collectors: shadow.(one))) == []
+    three = [backfill_failed_passes: 3, backfill_failing_since: ago(600)]
+    assert keys(snapshot([], collectors: shadow.(three))) == ["backfill_failing"]
+    assert keys(snapshot([], collectors: shadow.(backfill_blocked_since: ago(3600)))) == []
+
+    assert keys(snapshot([], collectors: shadow.(backfill_blocked_since: ago(86_401)))) ==
+             ["backfill_failing"]
+  end
 end

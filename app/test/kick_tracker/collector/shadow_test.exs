@@ -36,7 +36,8 @@ defmodule KickTracker.Collector.ShadowTest do
       covered!(c, "api", at.(0), at.(9))
       covered!(c, "api", at.(40), at.(59))
 
-      # Chat: we have minute 5 and minute 40; the shadow has 5 and 20..24.
+      # Chat: we have minute 5 and minute 40; the shadow has 5 and 20..24,
+      # which stay there (chat is not filled, project.md §10.5).
       Repo.insert_all("chat_minutes", [
         %{channel_id: c.id, minute: at.(5), stream_id: s, messages: 2, chatters: 1},
         %{channel_id: c.id, minute: at.(40), stream_id: s, messages: 1, chatters: 1}
@@ -94,12 +95,15 @@ defmodule KickTracker.Collector.ShadowTest do
     end
 
     defp backfill do
-      {:ok, summary} = Remote.with_conn(OtherSide.url(), &Backfill.run/1)
+      {:ok, summary} = Remote.snapshot(OtherSide.url(), &Backfill.run/1)
       summary
     end
 
-    test "the outage is filled from the shadow; what we had stays ours", %{channel: c, at: at} do
-      assert %{filled: 2} = backfill()
+    test "the outage's readings are filled from the shadow; what we had stays ours", %{
+      channel: c,
+      at: at
+    } do
+      assert %{filled: 30} = backfill()
 
       samples = rows("viewer_samples", ["observed_at"])
       assert length(samples) == 60
@@ -110,15 +114,11 @@ defmodule KickTracker.Collector.ShadowTest do
       assert [%{channel_id: id}] = rows("streams", ["id"])
       assert id == c.id
 
-      # Chat: only the whole minutes we had nothing for; minute 5 untouched.
-      chat =
-        rows("chat_minutes", ["minute"]) |> Map.new(&{DateTime.to_unix(&1.minute), &1.messages})
-
-      assert chat[DateTime.to_unix(at.(5))] == 2
-      for m <- 20..24, do: assert(chat[DateTime.to_unix(at.(m))] == 3)
-      assert map_size(chat) == 7
-
-      assert rows("coverage", ["id"]) |> Enum.filter(&(&1.collector == "shadow")) |> length() == 2
+      # One period per copied sample (the stream was live: never the whole
+      # hole).
+      shadow = rows("coverage", ["id"]) |> Enum.filter(&(&1.collector == "shadow"))
+      assert length(shadow) == 30
+      assert Enum.all?(shadow, &(&1.source == "api"))
 
       # The shadow as seen from here.
       assert [%{state: "shadow", epoch: 4}] =
@@ -134,14 +134,23 @@ defmodule KickTracker.Collector.ShadowTest do
                before
     end
 
-    test "a user removed here isn't brought back from the shadow", %{at: at} do
-      KickTracker.Removals.record(:user, 424_242)
+    test "chat is not filled: the minutes we missed stay a hole, and no chatter comes here", %{
+      at: at
+    } do
+      chat = fn ->
+        rows("chat_minutes", ["minute"]) |> Enum.map(&{DateTime.to_unix(&1.minute), &1.messages})
+      end
+
+      before = chat.()
+      assert before == [{DateTime.to_unix(at.(5)), 2}, {DateTime.to_unix(at.(40)), 1}]
       backfill()
 
-      assert rows("chat_minute_users", ["minute"])
-             |> Enum.filter(&(DateTime.compare(&1.minute, at.(20)) == :eq)) == []
-
+      assert chat.() == before
+      assert rows("chat_minute_users", ["minute"]) == []
       assert Repo.query!("SELECT 1 FROM kick_users WHERE id = 424242").rows == []
+
+      assert Repo.query!("SELECT 1 FROM coverage WHERE source = 'chat' AND collector = 'shadow'").rows ==
+               []
     end
   end
 

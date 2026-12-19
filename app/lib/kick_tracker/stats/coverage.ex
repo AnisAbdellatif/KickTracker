@@ -10,6 +10,11 @@ defmodule KickTracker.Stats.Coverage do
   Periods are always closed (`to_at` is the last outcome seen), so a
   collector that dies leaves no period claiming coverage it didn't have:
   any time no period covers is unknown, and counts as a gap.
+
+  Only our own periods are extended: a period imported from the shadow
+  collector (`collector = 'shadow'`, `Workers.Backfill`) vouches only for
+  what was copied with it, and as the latest period it also stops an
+  earlier one of ours being stretched across it.
   """
 
   alias KickTracker.Repo
@@ -28,6 +33,7 @@ defmodule KickTracker.Stats.Coverage do
             ORDER BY from_at DESC, id DESC LIMIT 1
           )
           AND ok = $3 AND to_at >= $4::timestamptz - make_interval(secs => $5::int) AND to_at <= $4::timestamptz
+          AND collector IS NULL
           """,
           [channel_id, source, ok?, at, max_gap_s]
         )

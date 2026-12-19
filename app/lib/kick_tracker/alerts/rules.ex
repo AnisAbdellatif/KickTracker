@@ -22,6 +22,8 @@ defmodule KickTracker.Alerts.Rules do
   @drift_s 30
   @collector_gone_s 90
   @shadow_gone_s 15 * 60
+  # Passes run every 5 minutes: 15 minutes of them.
+  @backfill_failed_passes 3
   @journal_behind_s 5 * 60
 
   @doc "The problems in a snapshot at `now`."
@@ -93,12 +95,37 @@ defmodule KickTracker.Alerts.Rules do
   # heartbeat, as last read by us. Stale means it stopped collecting or we
   # can't reach it; either way, losing this machine would lose data.
   defp shadow_problems(shadows, now) do
-    for s <- shadows, older_than?(s.heartbeat_at, now, @shadow_gone_s) do
-      %{
-        key: "shadow_down",
-        message:
-          "The shadow collector hasn't been seen collecting for #{ago(s.heartbeat_at, now)}: nothing covers an outage of this machine"
-      }
+    down =
+      for s <- shadows, older_than?(s.heartbeat_at, now, @shadow_gone_s) do
+        %{
+          key: "shadow_down",
+          message:
+            "The shadow collector hasn't been seen collecting for #{ago(s.heartbeat_at, now)}: nothing covers an outage of this machine"
+        }
+      end
+
+    # A source the backfill fails on pass after pass, or a collector's
+    # journal holding every pass back for a day: the holes stay open.
+    failing =
+      for s <- shadows,
+          message = backfill_problem(s, now),
+          do: %{key: "backfill_failing", message: message}
+
+    down ++ failing
+  end
+
+  defp backfill_problem(s, now) do
+    blocked = Map.get(s, :backfill_blocked_since)
+
+    cond do
+      Map.get(s, :backfill_failed_passes, 0) >= @backfill_failed_passes ->
+        "The backfill from the shadow has failed #{s.backfill_failed_passes} passes in a row, for #{ago(s.backfill_failing_since, now)}: the holes it should fill stay open (see the collector's log)"
+
+      blocked && older_than?(blocked, now, 86_400) ->
+        "The backfill from the shadow has been held back for #{ago(blocked, now)} by a collector's journal that can't be read: the holes it should fill stay open"
+
+      true ->
+        nil
     end
   end
 

@@ -25,6 +25,9 @@ defmodule KickTracker.Metrics.Outliers do
 
   @type reason :: :zero | :spike
 
+  @doc "How far apart, in seconds, a reading and a neighbour it is judged against may be."
+  def max_gap_s, do: @max_gap_s
+
   @doc """
   The flagged readings among one stream's samples (`{observed_at,
   viewers}`, any order), as `{observed_at, reason}`, oldest first.

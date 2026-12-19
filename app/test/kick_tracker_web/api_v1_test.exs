@@ -284,6 +284,31 @@ defmodule KickTrackerWeb.ApiV1Test do
                all["viewers"]
     end
 
+    test "a range wholly before the key's history is empty: no earlier minute's chat",
+         %{conn: conn, public: c} do
+      {_key, raw} = key!(scopes: ~w(channels chat), history_days: 1)
+      edge = div(DateTime.to_unix(DateTime.utc_now()) - 86_400, 60) * 60
+
+      Repo.insert_all(
+        "chat_minutes",
+        for(
+          m <- [edge, edge + 60],
+          do: %{channel_id: c.id, minute: DateTime.from_unix!(m), messages: 9, chatters: 4}
+        )
+      )
+
+      covered!(c, "chat", DateTime.from_unix!(edge - 3600), DateTime.utc_now())
+      from = edge - 7 * 86_400
+      path = "/channels/somestreamer/chat?res=raw&from=#{from}&to=#{from + 3600}"
+      body = json_response(api(conn, raw, path), 200)
+
+      assert body["clamped"] == true
+      assert body["from"] == body["to"]
+      # Before, the clamped range's minute was counted whole: 9 and 4.
+      refute Enum.any?(body["messages"], &(&1 not in [nil, 0]))
+      refute Enum.any?(body["chatters"], &(&1 not in [nil, 0]))
+    end
+
     test "history and resolution are held to the key's limits", %{conn: conn, streams: streams} do
       {_key, raw} = key!(scopes: ~w(channels viewers chat), history_days: 1, min_res: "1h")
 

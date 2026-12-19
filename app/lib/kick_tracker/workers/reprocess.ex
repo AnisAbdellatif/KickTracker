@@ -5,7 +5,9 @@ defmodule KickTracker.Workers.Reprocess do
 
     * `%{"kind" => "rollups", "from", "to"}`: recomputes `hourly_stats`
       for the range and `stream_stats` for streams overlapping it (and any
-      `"stream_ids"` given, after a correction);
+      `"stream_ids"` given, after a correction or a backfill; one gone
+      since is left out). With a `"channel_id"` (the backfill's jobs),
+      only that channel's hours and streams;
     * `%{"kind" => "replay", "from", "to", "channel_id"}`: runs stored
       `webhook_events` through the current handlers again: facts are
       upserts, so existing rows stay as they are and missing ones appear;
@@ -30,17 +32,25 @@ defmodule KickTracker.Workers.Reprocess do
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"kind" => "rollups"} = args}) do
-    {from, to} = range(args)
-    Rollups.hourly(from, to)
+    named_ids = Map.get(args, "stream_ids", [])
+    channel_id = args["channel_id"]
+    # A correction's job (no channel) covers its streams' readings; a
+    # backfill job's span is exactly what it copied.
+    {from, to} = if channel_id, do: range(args), else: args |> range() |> widen(named_ids)
+    Rollups.hourly(from, to, channel_id)
 
-    ids =
-      Repo.all(
-        from s in "streams",
-          where: s.started_at < ^to and (is_nil(s.ended_at) or s.ended_at > ^from),
-          select: s.id
-      )
+    overlapping =
+      from s in "streams",
+        where: s.started_at <= ^to and (is_nil(s.ended_at) or s.ended_at >= ^from),
+        select: s.id
 
-    ids = ids ++ Map.get(args, "stream_ids", [])
+    overlapping =
+      if channel_id,
+        do: where(overlapping, [s], s.channel_id == ^channel_id),
+        else: overlapping
+
+    named = from s in "streams", where: s.id in ^named_ids, select: s.id
+    ids = Repo.all(overlapping) ++ Repo.all(named)
     # A part of a merged stream changes its root's figures too.
     (ids ++ Rollups.roots(ids)) |> Enum.uniq() |> Enum.each(&Rollups.stream_stats/1)
     Logger.info("reprocess: rollups from #{from} to #{to}, #{length(ids)} streams")
@@ -89,6 +99,26 @@ defmodule KickTracker.Workers.Reprocess do
     {:ok, from, _} = DateTime.from_iso8601(from)
     {:ok, to, _} = DateTime.from_iso8601(to)
     {from, to}
+  end
+
+  # Every hour holding a reading of a correction's streams: a reading copied
+  # from the shadow may lie past its stream's end (project.md §10.5), and
+  # the correction changes that hour's figures too.
+  defp widen(range, []), do: range
+
+  defp widen({from, to}, ids) do
+    %{rows: [[first, last]]} =
+      Repo.query!(
+        """
+        SELECT min(v.observed_at), max(v.observed_at)
+        FROM streams s JOIN viewer_samples v ON v.channel_id = s.channel_id AND v.stream_id = s.id
+        WHERE s.id = ANY($1)
+        """,
+        [ids],
+        timeout: :timer.minutes(30)
+      )
+
+    {Enum.min([from, first || from], DateTime), Enum.max([to, last || to], DateTime)}
   end
 
   # A stuck job gives its slot back.
