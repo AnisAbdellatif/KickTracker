@@ -99,7 +99,8 @@ defmodule KickTracker.Collector.ShadowTest do
     end
 
     test "the outage is filled from the shadow; what we had stays ours", %{channel: c, at: at} do
-      assert %{filled: 2} = backfill()
+      # 30 samples, 5 chat minutes copied and one run of them recorded.
+      assert %{filled: 36} = backfill()
 
       samples = rows("viewer_samples", ["observed_at"])
       assert length(samples) == 60
@@ -118,7 +119,10 @@ defmodule KickTracker.Collector.ShadowTest do
       for m <- 20..24, do: assert(chat[DateTime.to_unix(at.(m))] == 3)
       assert map_size(chat) == 7
 
-      assert rows("coverage", ["id"]) |> Enum.filter(&(&1.collector == "shadow")) |> length() == 2
+      # One period per copied sample (the stream was live: never the whole
+      # hole), one for the chat minutes.
+      assert rows("coverage", ["id"]) |> Enum.filter(&(&1.collector == "shadow")) |> length() ==
+               31
 
       # The shadow as seen from here.
       assert [%{state: "shadow", epoch: 4}] =

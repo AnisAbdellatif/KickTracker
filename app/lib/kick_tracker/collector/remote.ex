@@ -33,4 +33,20 @@ defmodule KickTracker.Collector.Remote do
       GenServer.stop(conn, :normal)
     end
   end
+
+  @doc """
+  Runs `fun` inside one read-only REPEATABLE READ transaction on the
+  connection behind `query` (from `with_conn/2`), so every read in it sees
+  the same snapshot; rolled back after.
+  """
+  @spec snapshot((String.t(), list() -> list()), (-> term())) :: term()
+  def snapshot(query, fun) do
+    query.("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", [])
+
+    try do
+      fun.()
+    after
+      query.("ROLLBACK", [])
+    end
+  end
 end

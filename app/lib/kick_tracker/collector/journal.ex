@@ -69,14 +69,37 @@ defmodule KickTracker.Collector.Journal do
 
   @doc "How many writes wait, since when, and how many were set aside."
   @spec stats(GenServer.server()) :: %{
+          optional(:unavailable) => true,
           depth: non_neg_integer(),
           oldest_at: DateTime.t() | nil,
           buried: non_neg_integer()
         }
   def stats(server \\ __MODULE__) do
-    GenServer.call(server, :stats, 5_000)
+    case pending(server) do
+      {:ok, stats} -> stats
+      # Marked, so whoever reads it (the heartbeat, `Workers.Backfill`)
+      # can tell it from an empty journal.
+      :unavailable -> %{depth: 0, oldest_at: nil, buried: 0, unavailable: true}
+    end
+  end
+
+  @doc """
+  The same as `stats/1`, telling a journal that can't be asked
+  (`:unavailable`) from an empty one: what waits in it may still change
+  what we have (`Workers.Backfill`). Writes applied at once (`:direct`)
+  leave nothing waiting.
+  """
+  @spec pending(GenServer.server()) ::
+          {:ok,
+           %{depth: non_neg_integer(), oldest_at: DateTime.t() | nil, buried: non_neg_integer()}}
+          | :unavailable
+  def pending(server \\ __MODULE__) do
+    {:ok, GenServer.call(server, :stats, 5_000)}
   catch
-    :exit, _ -> %{depth: 0, oldest_at: nil, buried: 0}
+    :exit, _ ->
+      if server == __MODULE__ and mode() == :direct,
+        do: {:ok, %{depth: 0, oldest_at: nil, buried: 0}},
+        else: :unavailable
   end
 
   @doc "This journal's identity (a new file is a new journal)."
