@@ -139,7 +139,10 @@ defmodule KickTracker.Stats do
   """
   @spec insert_samples(String.t(), [map()]) :: :ok
   def insert_samples(table, rows, retried? \\ false) do
-    Repo.insert_all(table, rows, on_conflict: :nothing)
+    # At most 65 535 parameters a statement.
+    for chunk <- Enum.chunk_every(rows, 5_000),
+        do: Repo.insert_all(table, chunk, on_conflict: :nothing)
+
     :ok
   rescue
     error in Postgrex.Error ->
