@@ -1043,28 +1043,35 @@ already running.
     minute of our own committed meanwhile is in the plan. A minute whose
     chatters' rows on the shadow don't add up to its totals (fewer rows
     only where chatters were removed there, whom the totals still count)
-    is not copied, stays a hole, and is logged.
+    is not copied, stays a hole, and is logged. Chatters are read only
+    for the minutes a piece can copy, and a piece copies at most 200 000
+    chatters' rows (one minute at least), oldest first: the rest of a
+    longer hole stays a hole for the passes after.
   - **Passes** run one at a time (an advisory lock, on a connection of
     its own: a pass that dies frees it) and read the shadow in one
     read-only snapshot, one query per table for each channel and source:
-    one transaction on one connection, so a minute's totals and its
-    chatters are of the same moment. A connection lost on the way is not
-    replaced (a new one would read a later state): the read that finds
-    it gone ends the pass, as does any read that fails or takes more
-    than a minute (ten minutes for a pass's reads in all), what was
-    committed before it staying. Each channel and source is then applied
-    in its own local transaction: plan again, insert on the natural keys
-    (what the primary has always wins), record coverage, queue the
-    rollups. It takes row locks only on what it inserts or adds to (a
-    chatter's total in a stream, a user's name), and its foreign keys'
+    one transaction on one connection (a pass asks for its isolation
+    level first, and doesn't run at read committed), so a minute's
+    totals and its chatters are of the same moment. A connection lost on
+    the way is not replaced (a new one would read a later state): the
+    read that finds it gone ends the pass, as does any read that fails
+    or takes more than a minute (ten minutes for a pass in all), what
+    was committed before it staying. Each channel and source is then
+    applied in its own local transaction: plan again, insert on the
+    natural keys (what the primary has always wins), record coverage,
+    queue the rollups. It takes row locks only on what it inserts or
+    adds to (a chatter's total in a stream, a user's name), and its
+    foreign keys'
     key-share locks, which wait for no write the collection makes. While
     a chat piece runs, a batch of the collection's writer with a minute
-    of that channel waits for it (about a second for 100 000 chatter
-    rows, at most the two minutes a piece is given); the writer takes a
-    batch's chat locks first, with nothing else locked, so the two can't
-    wait for each other. A piece that fails is rolled back and logged as
-    an error, and the others go on. A pass over unchanged input writes
-    nothing.
+    of that channel waits for it: about two seconds for a piece of the
+    full 200 000 rows (measured: a second for 100 000). That size is
+    what bounds the wait: a piece has no time limit of its own, and the
+    pass's ten minutes are the only one, for its reads and its writes
+    alike. The writer takes a batch's chat locks first, with nothing
+    else locked, so the two can't wait for each other. A piece that
+    fails is rolled back and logged as an error, and the others go on. A
+    pass over unchanged input writes nothing.
   - **Rollups**: the job for what a channel and source copied is
     inserted **in that same transaction**, so it exists exactly when the
     rows do, whatever fails or dies afterwards (`Workers.Reprocess`,
@@ -1107,8 +1114,12 @@ already running.
     before the `backfill` queue, the jobs in it wait, and what they are
     for keeps its old hours and stream statistics until a build that
     runs the queue leads again (the last two days are rebuilt nightly
-    whatever the build). A chat piece that needs more than its two
-    minutes fails on every pass, and each time holds back the
+    whatever the build). A channel's chat hole is copied at 200 000
+    chatters' rows a pass, so a week of a large channel's chat takes
+    hours of passes. A pass that reaches its ten minutes is ended
+    whatever it is doing: the piece it was in is rolled back, and that
+    one and the ones after it are the next pass's. A piece whose
+    statements wait for another transaction's rows holds back the
     collection's writer for as long, when a batch has a minute of that
     channel (nothing is lost: the journal keeps it). The shadow's
     heartbeat is recorded as the pass's snapshot has it, at the pass's
