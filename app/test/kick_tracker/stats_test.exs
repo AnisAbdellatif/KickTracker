@@ -50,6 +50,22 @@ defmodule KickTracker.StatsTest do
     assert [%{end_source: "event"}] = stream(c)
   end
 
+  test "chat totals are set as given, a stream only where the minute has none, an equal row not rewritten",
+       %{c: c} do
+    [a, b] = for s <- [0, 3600], do: Stats.apply_stream(c.id, {:open, at(s)})
+    minute = %{minute: at(60), stream_id: nil, messages: 7, chatters: 3}
+    version = fn -> Repo.query!("SELECT ctid::text FROM chat_minutes").rows end
+
+    Stats.write_chat_totals(c.id, [minute])
+    before = version.()
+    Stats.write_chat_totals(c.id, [minute])
+    assert version.() == before
+
+    Stats.write_chat_totals(c.id, [%{minute | stream_id: a, messages: 9}])
+    Stats.write_chat_totals(c.id, [%{minute | stream_id: b, messages: 9}])
+    assert [%{messages: 9, chatters: 3, stream_id: ^a}] = rows("chat_minutes", ["minute"])
+  end
+
   test "recent streams carry their latest sample time", %{c: c} do
     id = Stats.apply_stream(c.id, {:open, @s})
 

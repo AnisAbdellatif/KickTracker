@@ -314,6 +314,33 @@ defmodule KickTracker.Stats do
   end
 
   @doc """
+  Sets chat minutes' totals, each `%{minute:, stream_id:, messages:,
+  chatters:}`, as counted where they were collected: the backfill copies
+  the shadow's, which still count chatters removed since (§12.7). A row
+  that already says so isn't rewritten.
+  """
+  @spec write_chat_totals(integer(), [map()]) :: :ok
+  def write_chat_totals(channel_id, minutes) do
+    for m <- minutes do
+      Repo.query!(
+        """
+        INSERT INTO chat_minutes AS c (channel_id, minute, stream_id, messages, chatters)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (channel_id, minute) DO UPDATE SET
+          messages = EXCLUDED.messages,
+          chatters = EXCLUDED.chatters,
+          stream_id = COALESCE(c.stream_id, EXCLUDED.stream_id)
+        WHERE (c.messages, c.chatters) IS DISTINCT FROM (EXCLUDED.messages, EXCLUDED.chatters)
+           OR c.stream_id IS NULL AND EXCLUDED.stream_id IS NOT NULL
+        """,
+        [channel_id, m.minute, m.stream_id, m.messages, m.chatters]
+      )
+    end
+
+    :ok
+  end
+
+  @doc """
   Gives a stream the channel's chat minutes that were written with no
   stream although they fall inside it (from its start, up to its end or
   `until`): minutes the collector wrote before it knew the stream had
