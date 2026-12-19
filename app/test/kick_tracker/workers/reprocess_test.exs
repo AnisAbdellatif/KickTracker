@@ -106,4 +106,21 @@ defmodule KickTracker.Workers.ReprocessTest do
     assert Enum.sort(for h <- rows("hourly_stats", ["hour"]), do: {h.channel_id, h.peak_viewers}) ==
              Enum.sort([{c.id, 60}, {other.id, 80}])
   end
+
+  test "a backfill job rebuilds only the hours it copied into, however long its stream" do
+    c = channel!()
+    s = stream!(c, ~U[2026-02-01 00:00:00Z], ~U[2026-03-03 00:00:00Z])
+    samples!(c, s, for(h <- 0..719, do: {DateTime.add(~U[2026-02-01 00:00:30Z], h * 3600), 100}))
+
+    perform_job(Reprocess, %{
+      "kind" => "rollups",
+      "channel_id" => c.id,
+      "from" => "2026-02-15T12:27:29Z",
+      "to" => "2026-02-15T12:32:31Z",
+      "stream_ids" => [s]
+    })
+
+    # Before, it rebuilt every hour of the stream's readings (720).
+    assert [%{hour: ~U[2026-02-15 12:00:00.000000Z]}] = rows("hourly_stats", ["hour"])
+  end
 end

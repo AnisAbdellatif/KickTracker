@@ -33,8 +33,10 @@ defmodule KickTracker.Workers.Reprocess do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"kind" => "rollups"} = args}) do
     named_ids = Map.get(args, "stream_ids", [])
-    {from, to} = args |> range() |> widen(named_ids)
     channel_id = args["channel_id"]
+    # A correction's job (no channel) covers its streams' readings; a
+    # backfill job's span is exactly what it copied.
+    {from, to} = if channel_id, do: range(args), else: args |> range() |> widen(named_ids)
     Rollups.hourly(from, to, channel_id)
 
     overlapping =
@@ -99,9 +101,9 @@ defmodule KickTracker.Workers.Reprocess do
     {from, to}
   end
 
-  # Every hour holding a reading of the named streams: a reading copied from
-  # the shadow may lie past its stream's end (project.md §10.5), and a
-  # correction changes that hour's figures too.
+  # Every hour holding a reading of a correction's streams: a reading copied
+  # from the shadow may lie past its stream's end (project.md §10.5), and
+  # the correction changes that hour's figures too.
   defp widen(range, []), do: range
 
   defp widen({from, to}, ids) do
