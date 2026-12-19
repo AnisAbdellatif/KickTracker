@@ -1416,7 +1416,9 @@ channel_events     (id, channel_id, occurred_at,
 - Both are recomputed by a job (last 3 hours every 5 minutes, last 2 days
   nightly), by a replay of stored webhooks (which queues the rollups of
   its range when done), by the shadow's backfill for what it copied (one
-  channel's hours, and the streams it names, §10.5) and by
+  channel's hours, and the streams it names, §10.5), by a correction
+  (its streams, and every hour holding one of their readings, past
+  their end too) and by
   `mix kick_tracker.rebuild` for any range (by default from the earliest
   raw fact of any kind). Rebuilds of `hourly_stats` take turns on an
   advisory lock and upsert their rows, so overlapping ones never

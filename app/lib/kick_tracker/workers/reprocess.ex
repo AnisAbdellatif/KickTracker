@@ -32,7 +32,8 @@ defmodule KickTracker.Workers.Reprocess do
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"kind" => "rollups"} = args}) do
-    {from, to} = range(args)
+    named_ids = Map.get(args, "stream_ids", [])
+    {from, to} = args |> range() |> widen(named_ids)
     channel_id = args["channel_id"]
     Rollups.hourly(from, to, channel_id)
 
@@ -46,7 +47,7 @@ defmodule KickTracker.Workers.Reprocess do
         do: where(overlapping, [s], s.channel_id == ^channel_id),
         else: overlapping
 
-    named = from s in "streams", where: s.id in ^Map.get(args, "stream_ids", []), select: s.id
+    named = from s in "streams", where: s.id in ^named_ids, select: s.id
     ids = Repo.all(overlapping) ++ Repo.all(named)
     # A part of a merged stream changes its root's figures too.
     (ids ++ Rollups.roots(ids)) |> Enum.uniq() |> Enum.each(&Rollups.stream_stats/1)
@@ -96,6 +97,26 @@ defmodule KickTracker.Workers.Reprocess do
     {:ok, from, _} = DateTime.from_iso8601(from)
     {:ok, to, _} = DateTime.from_iso8601(to)
     {from, to}
+  end
+
+  # Every hour holding a reading of the named streams: a reading copied from
+  # the shadow may lie past its stream's end (project.md §10.5), and a
+  # correction changes that hour's figures too.
+  defp widen(range, []), do: range
+
+  defp widen({from, to}, ids) do
+    %{rows: [[first, last]]} =
+      Repo.query!(
+        """
+        SELECT min(v.observed_at), max(v.observed_at)
+        FROM streams s JOIN viewer_samples v ON v.channel_id = s.channel_id AND v.stream_id = s.id
+        WHERE s.id = ANY($1)
+        """,
+        [ids],
+        timeout: :timer.minutes(30)
+      )
+
+    {Enum.min([from, first || from], DateTime), Enum.max([to, last || to], DateTime)}
   end
 
   # A stuck job gives its slot back.

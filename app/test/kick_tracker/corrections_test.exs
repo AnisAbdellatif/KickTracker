@@ -160,4 +160,29 @@ defmodule KickTracker.CorrectionsTest do
     assert Reports.period(c, at(-10), at(200)).streams == 2
     assert [%{revoked_at: %DateTime{}}] = Corrections.list(c.id)
   end
+
+  # The backfill copies the shadow's readings into a stream without moving
+  # its end (project.md §10.5), so they can lie in hours past it.
+  test "excluding a stream clears the hours of its readings past its end", %{c: c, admin: admin} do
+    e = stream!(c, at(180), at(238))
+    samples!(c, e, for(m <- 180..237, do: {at(m), 100}))
+    samples!(c, e, for(m <- 245..250, do: {at(m), 450}))
+    Rollups.hourly(at(180), at(300))
+    hour = ~U[2026-03-03 00:00:00Z]
+    assert [[450, _]] = hour_figures(c, hour)
+
+    assert {:ok, _} = Corrections.exclude(e, "rebroadcast", admin)
+    [job] = all_enqueued(worker: Reprocess)
+    perform_job(Reprocess, job.args)
+
+    # Before, the job rebuilt only the stream's start to end: 450 stayed.
+    assert hour_figures(c, hour) in [[], [[nil, nil]]]
+  end
+
+  defp hour_figures(c, hour) do
+    Repo.query!(
+      "SELECT peak_viewers, hours_watched FROM hourly_stats WHERE channel_id = $1 AND hour = $2",
+      [c.id, hour]
+    ).rows
+  end
 end
