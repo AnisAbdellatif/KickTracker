@@ -170,13 +170,18 @@ defmodule KickTracker.Rollups do
     MapSet.new(flags, &elem(&1, 0))
   end
 
-  defp flag_range(from, to) do
+  # Every stream with a reading in the hours rebuilt, whatever its start
+  # and end say: a reading may lie past its stream's end (the API lists a
+  # stream for a few seconds after it ends; one copied from the shadow,
+  # project.md §10.5), and the peaks read its flag all the same.
+  defp flag_range(from, to, channel_id) do
     Repo.query!(
       """
-      SELECT s.id, s.channel_id FROM streams s
-      WHERE s.started_at < $2 AND (s.ended_at IS NULL OR s.ended_at > $1)
+      SELECT DISTINCT v.stream_id, v.channel_id FROM viewer_samples v
+      WHERE v.observed_at >= $1 AND v.observed_at < $2
+        AND ($3::bigint IS NULL OR v.channel_id = $3)
       """,
-      [from, to],
+      [from, to, channel_id],
       timeout: @long_ms
     ).rows
     |> Enum.each(fn [stream_id, channel_id] ->
@@ -293,18 +298,19 @@ defmodule KickTracker.Rollups do
   # --- hourly_stats ------------------------------------------------------------
 
   @doc """
-  Recomputes `hourly_stats` for every channel, for every UTC hour from the
-  one containing `from` to the one containing `to`, both included. Rows
-  are replaced, so recomputing is always safe, also while another rebuild
-  of overlapping hours runs (they take turns on an advisory lock, and rows
-  are upserted).
+  Recomputes `hourly_stats` for every channel (or only `channel_id`, when
+  given: the backfill's jobs change one channel each), for every UTC hour
+  from the one containing `from` to the one containing `to`, both
+  included. Rows are replaced, so recomputing is always safe, also while
+  another rebuild of overlapping hours runs (they take turns on an
+  advisory lock, and rows are upserted).
 
   Viewer figures leave excluded streams out (`excluded_streams`); follows,
   chat and support count everything that happened in the channel.
   """
-  @spec hourly(DateTime.t(), DateTime.t()) :: :ok
+  @spec hourly(DateTime.t(), DateTime.t(), integer() | nil) :: :ok
   # sobelow_skip ["SQL.Query"]
-  def hourly(from, to) do
+  def hourly(from, to, channel_id \\ nil) do
     from = truncate_hour(from)
     to = to |> truncate_hour() |> DateTime.add(3600)
 
@@ -314,13 +320,15 @@ defmodule KickTracker.Rollups do
           Repo.query!("SELECT pg_advisory_xact_lock($1)", [@hourly_lock], timeout: @long_ms)
 
           # The peaks below leave flagged readings out: flag first.
-          flag_range(from, to)
+          flag_range(from, to, channel_id)
 
-          Repo.query!("DELETE FROM hourly_stats WHERE hour >= $1 AND hour < $2", [from, to],
+          Repo.query!(
+            "DELETE FROM hourly_stats WHERE hour >= $1 AND hour < $2 AND ($3::bigint IS NULL OR channel_id = $3)",
+            [from, to, channel_id],
             timeout: @long_ms
           )
 
-          Repo.query!(hourly_sql(), [from, to, Metrics.cap_s()], timeout: @long_ms)
+          Repo.query!(hourly_sql(), [from, to, Metrics.cap_s(), channel_id], timeout: @long_ms)
           :ok
         end,
         timeout: @long_ms
@@ -348,6 +356,7 @@ defmodule KickTracker.Rollups do
         AND v.observed_at < $2
         -- an excluded stream (a correction) counts in no viewer figure
         AND v.stream_id NOT IN (SELECT stream_id FROM excluded_streams)
+        AND ($4::bigint IS NULL OR v.channel_id = $4)
     ),
     parts AS (
       SELECT channel_id, date_trunc('hour', observed_at, 'UTC') AS hour,
@@ -363,16 +372,19 @@ defmodule KickTracker.Rollups do
       SELECT channel_id, date_trunc('hour', minute, 'UTC'), 0, NULL, NULL, NULL,
              count(*), sum(messages), NULL, 0, 0, 0, 0
       FROM chat_minutes WHERE minute >= $1 AND minute < $2
+        AND ($4::bigint IS NULL OR channel_id = $4)
       GROUP BY 1, 2
       UNION ALL
       SELECT channel_id, date_trunc('hour', observed_at, 'UTC'), 0, NULL, NULL, NULL, 0, 0,
              last(followers, observed_at), 0, 0, 0, 0
       FROM follower_samples WHERE observed_at >= $1 AND observed_at < $2
+        AND ($4::bigint IS NULL OR channel_id = $4)
       GROUP BY 1, 2
       UNION ALL
       SELECT channel_id, date_trunc('hour', occurred_at, 'UTC'), 0, NULL, NULL, NULL, 0, 0,
              NULL, count(*), 0, 0, 0
       FROM follows WHERE occurred_at >= $1 AND occurred_at < $2
+        AND ($4::bigint IS NULL OR channel_id = $4)
       GROUP BY 1, 2
       UNION ALL
       SELECT channel_id, date_trunc('hour', occurred_at, 'UTC'), 0, NULL, NULL, NULL, 0, 0, NULL, 0,
@@ -380,6 +392,7 @@ defmodule KickTracker.Rollups do
              coalesce(sum(quantity) FILTER (WHERE kind = 'gift'), 0),
              coalesce(sum(quantity) FILTER (WHERE kind = 'kicks'), 0)
       FROM support_events WHERE occurred_at >= $1 AND occurred_at < $2
+        AND ($4::bigint IS NULL OR channel_id = $4)
       GROUP BY 1, 2
     )
     INSERT INTO hourly_stats
