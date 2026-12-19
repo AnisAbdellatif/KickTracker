@@ -1614,9 +1614,8 @@ with a peak band, so downsampling never hides a peak. Viewer buckets follow
 the rollups: an excluded stream's readings are left out, and a flagged
 reading counts in the average but is never a max. Buckets without data
 are sent as `null` (a break), never 0. Chat counts are 0 only where chat
-coverage says we were listening (a raw minute without a row: for all of
-that minute, and once it is over), `null` where we weren't; subs, gifts
-and Kicks likewise with ingress coverage.
+coverage says we were listening, `null` where we weren't; subs, gifts and
+Kicks likewise with ingress coverage.
 
 ### 13.5 Data delivery
 

@@ -174,14 +174,8 @@ defmodule KickTracker.Series do
   # sobelow_skip ["SQL.Query"]
   def chat(%Channel{} = channel, from, to, requested \\ nil) do
     res = Resolution.choose(from, to, requested)
+    periods = periods(channel.id, "chat", from, to)
     grid = grid(from, to, res, channel.timezone)
-    # Raw minutes are whole: one at either edge of the query counts all of it.
-    {from_q, to_q} =
-      if res == :raw and grid != [],
-        do: {DateTime.from_unix!(hd(grid)), DateTime.from_unix!(List.last(grid) + 60)},
-        else: {from, to}
-
-    periods = periods(channel.id, "chat", from_q, to_q)
 
     rows =
       if res in [:raw, :m5, :m15] do
@@ -193,7 +187,7 @@ defmodule KickTracker.Series do
             AND $4::text IS NOT NULL
           GROUP BY 1
           """,
-          [channel.id, from_q, to, channel.timezone]
+          [channel.id, from, to, channel.timezone]
         ).rows
       else
         Repo.query!(
@@ -210,19 +204,14 @@ defmodule KickTracker.Series do
 
     [messages, chatters] = Resolution.fill(grid, Enum.map(rows, &List.to_tuple/1), 2)
     listening = covered_mask(grid, to, periods, @pad_s["chat"])
-    # A raw minute with no row is a quiet one only if all of it was heard.
-    heard = if res == :raw, do: heard_minutes(grid, periods, @pad_s["chat"]), else: listening
 
     %{
       res: Resolution.name(res),
       tz: channel.timezone,
       t: grid,
-      messages: zero_when_listening(messages, listening, heard),
+      messages: zero_when_listening(messages, listening),
       chatters:
-        if(res in [:raw, :m5, :m15],
-          do: zero_when_listening(chatters, listening, heard),
-          else: nil
-        ),
+        if(res in [:raw, :m5, :m15], do: zero_when_listening(chatters, listening), else: nil),
       gaps: gaps_from(periods, from, to, @pad_s["chat"])
     }
   end
@@ -492,7 +481,7 @@ defmodule KickTracker.Series do
   defp covered_mask(grid, to, periods, pad) do
     ok = Enum.filter(periods, & &1.ok)
     now = DateTime.utc_now()
-    ends = Enum.drop(grid, 1) ++ [DateTime.to_unix(to)]
+    ends = tl(grid) ++ [DateTime.to_unix(to)]
 
     Enum.zip_with(grid, ends, fn t, e ->
       from = DateTime.from_unix!(t)
@@ -502,40 +491,17 @@ defmodule KickTracker.Series do
     end)
   end
 
-  # Whether all of each minute `[t, t + 60)` is over and covered, to the
-  # microsecond, whatever the query's edges.
-  defp heard_minutes(grid, periods, pad) do
-    now = System.os_time(:microsecond)
-    us = &DateTime.to_unix(&1, :microsecond)
-    ok = Enum.sort(for p <- periods, p.ok, do: {us.(p.from_at), us.(p.to_at) + pad * 1_000_000})
-
-    for t <- grid do
-      {a, b} = {t * 1_000_000, (t + 60) * 1_000_000}
-      # Sorted by start: covered up to wherever the first gap is.
-      b <= now and
-        Enum.reduce(ok, a, fn {x, y}, at -> if x <= at, do: max(at, y), else: at end) >= b
-    end
-  end
-
-  # An empty bucket is 0 where `heard` (by default, where listening).
-  defp zero_when_listening(values, mask, heard \\ nil) do
-    Enum.zip_with([values, mask, heard || mask], fn
-      [nil, true, true] -> 0
-      [nil, _, _] -> nil
-      [v, true, _] -> v
-      [_v, false, _] -> nil
+  defp zero_when_listening(values, mask) do
+    Enum.zip_with(values, mask, fn
+      nil, true -> 0
+      v, true -> v
+      _v, false -> nil
     end)
   end
 
   defp minute_grid(from, to) do
     first = div(DateTime.to_unix(from), 60) * 60
-    # The last second before `to`, to the µs: a range ending 1µs into a
-    # minute holds that minute.
-    last = div(DateTime.to_unix(to, :microsecond) - 1, 1_000_000)
-    # An empty range (a key's clamped history) holds no minute: rounded
-    # down, it would count the one before.
-    if last < first or DateTime.compare(from, to) != :lt,
-      do: [],
-      else: Enum.to_list(first..last//60)
+    last = DateTime.to_unix(to) - 1
+    if last < first, do: [], else: Enum.to_list(first..last//60)
   end
 end

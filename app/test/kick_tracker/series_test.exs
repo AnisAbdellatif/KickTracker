@@ -58,48 +58,6 @@ defmodule KickTracker.SeriesTest do
     assert chat.gaps == [[DateTime.to_unix(at(10)), DateTime.to_unix(at(20))]]
   end
 
-  test "a raw chat minute without a row is 0 only if all of it was heard", %{c: c} do
-    # Heard from 20:00 to 20:03:30 (vouching to 20:04:30): minute 4 is half heard.
-    covered!(c, "chat", at(0), DateTime.add(at(3), 30))
-
-    Repo.insert_all("chat_minutes", [%{channel_id: c.id, minute: at(4), messages: 2, chatters: 1}])
-
-    chat = Series.chat(c, at(0), at(10), :raw)
-    assert Enum.slice(chat.messages, 0, 6) == [0, 0, 0, 0, 2, nil]
-    assert Enum.at(chat.chatters, 3) == 0
-
-    # The same half-heard minute without a row is unknown, not quiet.
-    Repo.query!("DELETE FROM chat_minutes WHERE channel_id = $1", [c.id])
-    assert Enum.at(Series.chat(c, at(0), at(10), :raw).messages, 4) == nil
-  end
-
-  test "a raw minute is judged whole, whatever the query's edges", %{c: c} do
-    half = &DateTime.add(at(&1), 30)
-    # Heard [20:09:30, 20:10:30): the query ends there, the minute doesn't.
-    covered!(c, "chat", half.(9), half.(9))
-    assert Series.chat(c, at(10), half.(10), :raw).messages == [nil]
-
-    # A query starting halfway through a minute shows its row.
-    covered!(c, "chat", at(20), at(20))
-
-    Repo.insert_all("chat_minutes", [
-      %{channel_id: c.id, minute: at(20), messages: 9, chatters: 1}
-    ])
-
-    assert Series.chat(c, half.(20), at(21), :raw).messages == [9]
-
-    # A gap of one microsecond in it: not all of it heard.
-    late = DateTime.add(at(30), 1, :microsecond)
-    covered!(c, "chat", late, late)
-    assert Series.chat(c, at(30), at(31), :raw).messages == [nil]
-  end
-
-  test "a range ending a microsecond into a minute holds that minute", %{c: c} do
-    covered!(c, "chat", at(40), at(41))
-
-    assert Series.chat(c, at(40), DateTime.add(at(40), 1, :microsecond), :raw).messages == [0]
-  end
-
   test "coverage is the share of the period collected, from when tracking began", %{c: c} do
     c = %{c | tracked_since: at(0)}
     assert_in_delta Series.coverage(c, "api", at(-600), at(60)), 50 / 60, 0.001
