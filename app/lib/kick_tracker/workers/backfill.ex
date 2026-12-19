@@ -9,9 +9,10 @@ defmodule KickTracker.Workers.Backfill do
   settled on both sides, and decides which of the shadow's readings and
   chat minutes to copy. They are inserted here on their natural keys, so
   a row we have always wins. Every read of a pass is of one snapshot of
-  the shadow's database (`Remote.snapshot/2`), so a minute's totals and
-  its chatters are of the same moment; a connection lost on the way is
-  not replaced, and the read that finds it gone ends the pass.
+  the shadow's database (`Remote.snapshot/2`; a pass asks its connection's
+  isolation level first, and doesn't run at read committed), so a minute's
+  totals and its chatters are of the same moment; a connection lost on the
+  way is not replaced, and the read that finds it gone ends the pass.
 
   **Streams are our collection's alone.** The pass never inserts, ends,
   reopens or otherwise writes a `streams` or `stream_changes` row, and
@@ -64,7 +65,10 @@ defmodule KickTracker.Workers.Backfill do
   there after all, the piece fails and rolls back. A minute whose
   chatters' rows on the shadow don't add up to its totals (fewer rows only
   where chatters were removed there) isn't copied, stays a hole, and is
-  logged.
+  logged. Chatters are read only for the minutes a piece can copy (none
+  of ours, in a stream we have or in none), and for `@chat_rows` rows of
+  them at most (a minute at least), oldest first: the rest of a longer
+  hole stays a hole, and is the next passes'.
 
   Each channel and source is applied in a transaction of its own, which
   takes row locks only on what it inserts or adds to (a chatter's total
@@ -72,7 +76,10 @@ defmodule KickTracker.Workers.Backfill do
   keys, which wait for no write our collection makes; one failing is
   logged as an error and rolled back, and the others go on. While a chat
   piece runs, a batch of our writer's with a minute of that channel waits
-  for it, with no row locked: at most the two minutes a piece is given.
+  for it, with no row locked: about two seconds for a piece of the full
+  `@chat_rows`. A piece has no time limit of its own (a transaction's
+  doesn't count inside the connection the pass keeps); the pass's ten
+  minutes are the only one, for its reads and its writes alike.
   The rollup job for what a piece copied is inserted in that same
   transaction: it exists if and only if the rows do, whatever fails or
   dies afterwards. It names its channel (only that channel's hours are
@@ -131,6 +138,11 @@ defmodule KickTracker.Workers.Backfill do
   # before these jobs named their channel would rebuild every channel for
   # each of them, and a build that old doesn't run this queue.
   @rollup_queue :backfill
+  # How many chatters' rows a chat piece copies at most (a minute at
+  # least), oldest first; the rest is the next passes'. It bounds what a
+  # piece holds in memory and how long it holds the channel's chat lock,
+  # which our writer waits for (a few seconds at this size).
+  @chat_rows 200_000
   # How far from a copied viewer reading a figure of another can change
   # (a whole second past the outlier window, which counts in seconds).
   @reach_s Metrics.Outliers.max_gap_s() + 1
@@ -167,8 +179,10 @@ defmodule KickTracker.Workers.Backfill do
   @doc false
   # Public for tests: one pass with a query function on the shadow's
   # database, `Remote.snapshot/2`'s: every read of the pass has to see one
-  # snapshot. Options (test seams): `now:`, and `journal:`, a function
-  # answering like `Journal.pending/0`. Returns `%{filled: n, ...}`;
+  # snapshot. Options (test seams): `now:`, `chat_rows:` (`@chat_rows`),
+  # and `journal:`, a function answering like `Journal.pending/0`. The
+  # ten minutes are the whole pass's: nothing run on this connection can
+  # have a time limit of its own. Returns `%{filled: n, ...}`;
   # `locked: true` (and nothing filled) when another pass holds the lock.
   def run(shadow, opts \\ []) do
     Repo.checkout(
@@ -190,6 +204,11 @@ defmodule KickTracker.Workers.Backfill do
   end
 
   defp pass(shadow, opts) do
+    # Not a plain connection's reads, each of its own moment (this
+    # catches the wrong caller; `Remote.snapshot/2` is what pins them).
+    if shadow.("SHOW transaction_isolation", []) != [["repeatable read"]],
+      do: raise("the shadow isn't being read in one snapshot (Remote.snapshot/2)")
+
     now = Keyword.get_lazy(opts, :now, fn -> hd(hd(Repo.query!("SELECT now()").rows)) end)
     journal = Keyword.get(opts, :journal, &Journal.pending/0).()
     others = other_journals()
@@ -203,7 +222,8 @@ defmodule KickTracker.Workers.Backfill do
           {:ok, %{oldest_at: oldest}} -> oldest
           :unavailable -> :unavailable
         end,
-      bound: elem(others, 0)
+      bound: elem(others, 0),
+      chat_rows: Keyword.get(opts, :chat_rows, @chat_rows)
     }
 
     # Collectors whose journal is unknown: what they hold back waits.
@@ -371,34 +391,31 @@ defmodule KickTracker.Workers.Backfill do
         {:ok, 0, 0}
 
       ranges ->
-        data = read(ctx.shadow, source, shadow_id, main_id, ranges)
+        data = read(ctx, source, shadow_id, main_id, ranges)
 
         try do
           if source == "api", do: categories!(data.samples)
 
           {:ok, {n, skipped}} =
-            Repo.transaction(
-              fn ->
-                # Chat: whatever a deletion, an import or our own writer
-                # commits while we wait for the locks is in the plan, and
-                # none of them writes the channel's minutes until we commit.
-                if source == "chat" do
-                  Privacy.lock!()
-                  Stats.lock_chat!(main_id)
-                end
+            Repo.transaction(fn ->
+              # Chat: whatever a deletion, an import or our own writer
+              # commits while we wait for the locks is in the plan, and
+              # none of them writes the channel's minutes until we commit.
+              if source == "chat" do
+                Privacy.lock!()
+                Stats.lock_chat!(main_id)
+              end
 
-                plan = plan.()
+              plan = plan.()
 
-                if BackfillPlan.ranges(plan) == [] do
-                  {0, 0}
-                else
-                  done = apply_fill(source, main_id, plan, data, ctx)
-                  rollups!(main_id, hull(done.spans), done.streams)
-                  {done.filled, done.skipped}
-                end
-              end,
-              timeout: 120_000
-            )
+              if BackfillPlan.ranges(plan) == [] do
+                {0, 0}
+              else
+                done = apply_fill(source, main_id, plan, data, ctx)
+                rollups!(main_id, hull(done.spans), done.streams)
+                {done.filled, done.skipped}
+              end
+            end)
 
           {:ok, n, skipped}
         rescue
@@ -425,7 +442,7 @@ defmodule KickTracker.Workers.Backfill do
 
   # --- reading the shadow: one query a table, for all the ranges ----------------
 
-  defp read(shadow, "api", shadow_id, _main_id, ranges) do
+  defp read(%{shadow: shadow}, "api", shadow_id, _main_id, ranges) do
     params = [shadow_id | unzip(ranges)]
 
     %{
@@ -459,8 +476,8 @@ defmodule KickTracker.Workers.Backfill do
     }
   end
 
-  defp read(shadow, "subscribers", shadow_id, _main_id, ranges) do
-    shadow.(
+  defp read(ctx, "subscribers", shadow_id, _main_id, ranges) do
+    ctx.shadow.(
       """
       SELECT v.observed_at, v.active, v.active_gifted, v.canceled FROM subscriber_samples v
       JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
@@ -471,8 +488,8 @@ defmodule KickTracker.Workers.Backfill do
     )
   end
 
-  defp read(shadow, "followers", shadow_id, _main_id, ranges) do
-    shadow.(
+  defp read(ctx, "followers", shadow_id, _main_id, ranges) do
+    ctx.shadow.(
       """
       SELECT v.observed_at, v.followers FROM follower_samples v
       JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
@@ -484,8 +501,13 @@ defmodule KickTracker.Workers.Backfill do
   end
 
   # The shadow's whole-minute rows in the ranges, and the chatters (with
-  # their names) of those we have no row for: only those may be copied.
-  defp read(shadow, "chat", shadow_id, main_id, ranges) do
+  # their names) of those that can be copied now: ones we have no row for,
+  # in a stream we have or in none, oldest first up to the piece's size.
+  # A minute whose chatters aren't read here isn't copied by this pass.
+  # shortcut: minutes whose rows don't add up are read again every pass,
+  # and a piece's size of them would hold back the minutes after them;
+  # set them aside when the "don't add up" warning shows that many.
+  defp read(%{shadow: shadow} = ctx, "chat", shadow_id, main_id, ranges) do
     minutes =
       shadow.(
         """
@@ -499,7 +521,19 @@ defmodule KickTracker.Workers.Backfill do
       )
 
     local = local_minutes(main_id, Enum.map(minutes, &hd/1))
-    wanted = for [m | _] <- minutes, not Map.has_key?(local, us(m)), do: m
+    ours = stream_ids(main_id, for([_, _, _, started_at] <- minutes, do: started_at))
+
+    {wanted, _rows} =
+      minutes
+      |> Enum.filter(fn [m, _, _, started_at] ->
+        not Map.has_key?(local, us(m)) and (started_at == nil or ours[us(started_at)] != nil)
+      end)
+      |> Enum.sort_by(&us(hd(&1)))
+      |> Enum.reduce_while({[], 0}, fn [m, _, chatters, _], {wanted, rows} ->
+        if wanted == [] or rows + chatters <= ctx.chat_rows,
+          do: {:cont, {[m | wanted], rows + chatters}},
+          else: {:halt, {wanted, rows}}
+      end)
 
     chatters =
       if wanted == [],
@@ -670,18 +704,22 @@ defmodule KickTracker.Workers.Backfill do
 
     {waiting, minutes} = Enum.split_with(candidates, &MapSet.member?(lacking, us(&1)))
 
-    # A minute is copied whole or not at all: one whose rows don't add up
-    # to its totals stays a hole.
+    # A minute is copied whole or not at all. One whose chatters weren't
+    # read (past this piece's size, or not to be copied when the shadow
+    # was read) is left to a later pass, and one whose rows don't add up
+    # to its totals stays a hole: neither is copied or recorded.
+    theirs = fn m ->
+      k = us(m)
+      if not is_map_key(local, k), do: data.minutes[k]
+    end
+
+    minutes = Enum.reject(minutes, &(theirs.(&1) != nil and data.chatters[us(&1)] == nil))
+
     {torn, minutes} =
       Enum.split_with(minutes, fn m ->
-        k = us(m)
-
-        case data.minutes[k] do
-          {_, messages, chatters, _} when not is_map_key(local, k) ->
-            not whole?(messages, chatters, data.chatters[k])
-
-          _ ->
-            false
+        case theirs.(m) do
+          {_, messages, chatters, _} -> not whole?(messages, chatters, data.chatters[us(m)])
+          nil -> false
         end
       end)
 
@@ -740,10 +778,7 @@ defmodule KickTracker.Workers.Backfill do
 
   # A minute's rows on the shadow against its totals: one row a chatter,
   # or fewer where chatters were removed there, whose messages (one each
-  # at least) the totals still count. No rows at all for a minute that
-  # was ours when the shadow was read: its chatters weren't asked for.
-  defp whole?(_messages, _chatters, nil), do: false
-
+  # at least) the totals still count.
   defp whole?(messages, chatters, users) do
     gone = chatters - length(users)
     sum = Enum.sum_by(users, fn [_, _, n | _] -> n end)

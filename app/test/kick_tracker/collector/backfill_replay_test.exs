@@ -501,6 +501,8 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
       # Once the minutes are read the session is closed under the pass (by
       # the server here, as idle), and the minute changes on the shadow.
+      # Then long enough for a connection that reconnects by itself to be
+      # back: its reads would be of a later state, and must not be taken.
       cut = fn shadow ->
         fn sql, params ->
           rows = shadow.(sql, params)
@@ -509,7 +511,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
             shadow.("SET LOCAL idle_in_transaction_session_timeout = '100ms'", [])
             OtherSide.query!("UPDATE chat_minute_users SET messages = 5")
             OtherSide.query!("UPDATE chat_minutes SET messages = 5")
-            Process.sleep(1_000)
+            Process.sleep(2_500)
           end
 
           rows
@@ -527,6 +529,24 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert %{filled: 2, failed: 0} = pass(1500)
       assert chat(c) == %{120.0 => 5}
       assert [%{messages: 5}] = rows("chat_minute_users", ["minute"])
+    end
+
+    test "a pass handed a connection that isn't in a snapshot doesn't run", %{
+      c: c,
+      sc: sc,
+      ss: ss
+    } do
+      mark!(c, "chat", [0, 600])
+      shadow_cover!(sc, "chat", 0, 600)
+      shadow_chat!(sc, ss, 120, 3)
+
+      assert {:error, %RuntimeError{message: "the shadow isn't being read in one snapshot" <> _}} =
+               Remote.with_conn(
+                 OtherSide.url(),
+                 &Backfill.run(&1, now: at(1200), journal: fn -> @empty end)
+               )
+
+      assert chat(c) == %{} and imported(c, "chat") == []
     end
 
     test "a minute whose chatters' rows don't add up to its totals on the shadow waits until they do",
@@ -607,7 +627,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
   describe "what a pass reads and writes" do
     # A pass with every query to the shadow counted: {summary, [{sql, rows}]}.
-    defp counted_pass(now_s, during \\ nil) do
+    defp counted_pass(now_s, during \\ nil, opts \\ []) do
       {:ok, log} = Agent.start_link(fn -> [] end)
       before = ours_alone()
 
@@ -620,7 +640,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
             rows
           end
 
-          Backfill.run(query, now: at(now_s), journal: fn -> @empty end)
+          Backfill.run(query, [now: at(now_s), journal: fn -> @empty end] ++ opts)
         end)
 
       assert ours_alone() == before
@@ -876,9 +896,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert first == 150
 
       {%{filled: 0}, queries} = counted_pass(1800)
-      # The channels, the coverage, the API's samples and streams for all
-      # 150 holes, the shadow's heartbeat.
-      assert length(queries) == 5
+      # That it is in a snapshot, the channels, the coverage, the API's
+      # samples and streams for all 150 holes, the shadow's heartbeat.
+      assert length(queries) == 6
       refute Enum.any?(queries, fn {sql, _} -> sql =~ "stream_changes" end)
     end
 
@@ -900,6 +920,50 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert first > 300
       {%{filled: 0}, queries} = counted_pass(1800)
       refute Enum.any?(queries, fn {sql, _} -> sql =~ "FROM chat_minute_users" end)
+    end
+
+    test "a chat hole of more chatters' rows than a piece takes is copied oldest first, pass after pass",
+         %{c: c, sc: sc, ss: ss} do
+      mark!(c, "chat", [0, 600])
+      shadow_cover!(sc, "chat", 0, 600)
+      for s <- [120, 180, 240, 300], do: shadow_chat!(sc, ss, s, 3)
+
+      assert %{failed: 0, filled: 4} = pass(1200, chat_rows: 2)
+      assert chat(c) == %{120.0 => 3, 180.0 => 3}
+      # Nothing vouches for the minutes left for later.
+      assert imported(c, "chat") == [{60.0, 180.0}, {360.0, 540.0}]
+
+      assert %{failed: 0, filled: 3} = pass(1500, chat_rows: 2)
+      assert chat(c) == %{120.0 => 3, 180.0 => 3, 240.0 => 3, 300.0 => 3}
+      assert imported(c, "chat") == [{60.0, 180.0}, {240.0, 300.0}, {360.0, 540.0}]
+      assert length(jobs()) == 2
+
+      before = everything()
+      assert %{failed: 0, filled: 0} = pass(1800, chat_rows: 2)
+      assert everything() == before
+    end
+
+    test "a minute waiting for its stream isn't asked for its chatters, and doesn't hold back the others",
+         %{c: c, sc: sc, ss: ss} do
+      mark!(c, "chat", [0, 600])
+      shadow_cover!(sc, "chat", 0, 600)
+      shadow_chat!(sc, shadow_stream!(sc, 70, 250), 120, 3)
+      shadow_chat!(sc, ss, 300, 3)
+
+      # A piece of one row: not the older minute's, which can't be copied.
+      {summary, queries} = counted_pass(1200, nil, chat_rows: 1)
+      assert %{failed: 0, skipped: 1} = summary
+      assert chat(c) == %{300.0 => 3}
+
+      assert [[minute | _]] =
+               for(
+                 {sql, rows} <- queries,
+                 sql =~ "FROM chat_minute_users u",
+                 row <- rows,
+                 do: row
+               )
+
+      assert secs(minute) == 300.0
     end
   end
 
@@ -2107,6 +2171,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
               counts <- list_of(integer(1..5), length: 12),
               streamless <- list_of(boolean(), length: 12),
               passes <- list_of(integer(2000..6000), min_length: 1, max_length: 4),
+              # Half the time the passes before the last copy chat a few
+              # chatters' rows at a time, leaving the rest for later ones.
+              piece <- one_of([constant(200_000), integer(1..3)]),
               max_runs: 20,
               # A run takes over half a second: a failure is reported
               # before the smallest input is found.
@@ -2206,7 +2273,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                     Rollups.stream_stats(stream!(c, at(start), finish && at(finish)))
                   end
 
-                  pass(p)
+                  pass(p, chat_rows: if(p == 9800, do: 200_000, else: piece))
                 end
 
               # --- what must be here, from the inputs alone
