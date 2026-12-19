@@ -58,6 +58,21 @@ defmodule KickTracker.SeriesTest do
     assert chat.gaps == [[DateTime.to_unix(at(10)), DateTime.to_unix(at(20))]]
   end
 
+  test "a raw chat minute without a row is 0 only if all of it was heard", %{c: c} do
+    # Heard from 20:00 to 20:03:30 (vouching to 20:04:30): minute 4 is half heard.
+    covered!(c, "chat", at(0), DateTime.add(at(3), 30))
+
+    Repo.insert_all("chat_minutes", [%{channel_id: c.id, minute: at(4), messages: 2, chatters: 1}])
+
+    chat = Series.chat(c, at(0), at(10), :raw)
+    assert Enum.slice(chat.messages, 0, 6) == [0, 0, 0, 0, 2, nil]
+    assert Enum.at(chat.chatters, 3) == 0
+
+    # The same half-heard minute without a row is unknown, not quiet.
+    Repo.query!("DELETE FROM chat_minutes WHERE channel_id = $1", [c.id])
+    assert Enum.at(Series.chat(c, at(0), at(10), :raw).messages, 4) == nil
+  end
+
   test "coverage is the share of the period collected, from when tracking began", %{c: c} do
     c = %{c | tracked_since: at(0)}
     assert_in_delta Series.coverage(c, "api", at(-600), at(60)), 50 / 60, 0.001

@@ -204,14 +204,20 @@ defmodule KickTracker.Series do
 
     [messages, chatters] = Resolution.fill(grid, Enum.map(rows, &List.to_tuple/1), 2)
     listening = covered_mask(grid, to, periods, @pad_s["chat"])
+    # A raw minute with no row is a quiet one only if all of it was heard.
+    heard =
+      if res == :raw, do: covered_mask(grid, to, periods, @pad_s["chat"], 1.0), else: listening
 
     %{
       res: Resolution.name(res),
       tz: channel.timezone,
       t: grid,
-      messages: zero_when_listening(messages, listening),
+      messages: zero_when_listening(messages, listening, heard),
       chatters:
-        if(res in [:raw, :m5, :m15], do: zero_when_listening(chatters, listening), else: nil),
+        if(res in [:raw, :m5, :m15],
+          do: zero_when_listening(chatters, listening, heard),
+          else: nil
+        ),
       gaps: gaps_from(periods, from, to, @pad_s["chat"])
     }
   end
@@ -475,10 +481,10 @@ defmodule KickTracker.Series do
     end
   end
 
-  # Whether each bucket was mostly covered. A bucket runs to the next
+  # Whether each bucket was covered at least `share`. A bucket runs to the next
   # one's start (days and weeks vary with daylight saving), the last to
   # `to`, and only up to now: the future is neither.
-  defp covered_mask(grid, to, periods, pad) do
+  defp covered_mask(grid, to, periods, pad, share \\ 0.5) do
     ok = Enum.filter(periods, & &1.ok)
     now = DateTime.utc_now()
     ends = tl(grid) ++ [DateTime.to_unix(to)]
@@ -487,15 +493,17 @@ defmodule KickTracker.Series do
       from = DateTime.from_unix!(t)
       e = Enum.min([DateTime.from_unix!(max(e, t + 1)), now], DateTime)
 
-      DateTime.compare(e, from) == :gt and Coverage.fraction(ok, from, e, pad) >= 0.5
+      DateTime.compare(e, from) == :gt and Coverage.fraction(ok, from, e, pad) >= share
     end)
   end
 
-  defp zero_when_listening(values, mask) do
-    Enum.zip_with(values, mask, fn
-      nil, true -> 0
-      v, true -> v
-      _v, false -> nil
+  # An empty bucket is 0 where `heard` (by default, where listening).
+  defp zero_when_listening(values, mask, heard \\ nil) do
+    Enum.zip_with([values, mask, heard || mask], fn
+      [nil, true, true] -> 0
+      [nil, _, _] -> nil
+      [v, true, _] -> v
+      [_v, false, _] -> nil
     end)
   end
 
