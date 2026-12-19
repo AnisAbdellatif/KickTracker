@@ -174,8 +174,14 @@ defmodule KickTracker.Series do
   # sobelow_skip ["SQL.Query"]
   def chat(%Channel{} = channel, from, to, requested \\ nil) do
     res = Resolution.choose(from, to, requested)
-    periods = periods(channel.id, "chat", from, to)
     grid = grid(from, to, res, channel.timezone)
+    # Raw minutes are whole: one at either edge of the query counts all of it.
+    {from_q, to_q} =
+      if res == :raw and grid != [],
+        do: {DateTime.from_unix!(hd(grid)), DateTime.from_unix!(List.last(grid) + 60)},
+        else: {from, to}
+
+    periods = periods(channel.id, "chat", from_q, to_q)
 
     rows =
       if res in [:raw, :m5, :m15] do
@@ -187,7 +193,7 @@ defmodule KickTracker.Series do
             AND $4::text IS NOT NULL
           GROUP BY 1
           """,
-          [channel.id, from, to, channel.timezone]
+          [channel.id, from_q, to, channel.timezone]
         ).rows
       else
         Repo.query!(
@@ -205,8 +211,7 @@ defmodule KickTracker.Series do
     [messages, chatters] = Resolution.fill(grid, Enum.map(rows, &List.to_tuple/1), 2)
     listening = covered_mask(grid, to, periods, @pad_s["chat"])
     # A raw minute with no row is a quiet one only if all of it was heard.
-    heard =
-      if res == :raw, do: covered_mask(grid, to, periods, @pad_s["chat"], 1.0), else: listening
+    heard = if res == :raw, do: heard_minutes(grid, periods, @pad_s["chat"]), else: listening
 
     %{
       res: Resolution.name(res),
@@ -481,10 +486,10 @@ defmodule KickTracker.Series do
     end
   end
 
-  # Whether each bucket was covered at least `share`. A bucket runs to the next
+  # Whether each bucket was mostly covered. A bucket runs to the next
   # one's start (days and weeks vary with daylight saving), the last to
   # `to`, and only up to now: the future is neither.
-  defp covered_mask(grid, to, periods, pad, share \\ 0.5) do
+  defp covered_mask(grid, to, periods, pad) do
     ok = Enum.filter(periods, & &1.ok)
     now = DateTime.utc_now()
     ends = tl(grid) ++ [DateTime.to_unix(to)]
@@ -493,8 +498,23 @@ defmodule KickTracker.Series do
       from = DateTime.from_unix!(t)
       e = Enum.min([DateTime.from_unix!(max(e, t + 1)), now], DateTime)
 
-      DateTime.compare(e, from) == :gt and Coverage.fraction(ok, from, e, pad) >= share
+      DateTime.compare(e, from) == :gt and Coverage.fraction(ok, from, e, pad) >= 0.5
     end)
+  end
+
+  # Whether all of each minute `[t, t + 60)` is over and covered, to the
+  # microsecond, whatever the query's edges.
+  defp heard_minutes(grid, periods, pad) do
+    now = System.os_time(:microsecond)
+    us = &DateTime.to_unix(&1, :microsecond)
+    ok = Enum.sort(for p <- periods, p.ok, do: {us.(p.from_at), us.(p.to_at) + pad * 1_000_000})
+
+    for t <- grid do
+      {a, b} = {t * 1_000_000, (t + 60) * 1_000_000}
+      # Sorted by start: covered up to wherever the first gap is.
+      b <= now and
+        Enum.reduce(ok, a, fn {x, y}, at -> if x <= at, do: max(at, y), else: at end) >= b
+    end
   end
 
   # An empty bucket is 0 where `heard` (by default, where listening).

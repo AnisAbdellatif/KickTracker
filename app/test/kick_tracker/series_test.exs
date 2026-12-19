@@ -73,6 +73,27 @@ defmodule KickTracker.SeriesTest do
     assert Enum.at(Series.chat(c, at(0), at(10), :raw).messages, 4) == nil
   end
 
+  test "a raw minute is judged whole, whatever the query's edges", %{c: c} do
+    half = &DateTime.add(at(&1), 30)
+    # Heard [20:09:30, 20:10:30): the query ends there, the minute doesn't.
+    covered!(c, "chat", half.(9), half.(9))
+    assert Series.chat(c, at(10), half.(10), :raw).messages == [nil]
+
+    # A query starting halfway through a minute shows its row.
+    covered!(c, "chat", at(20), at(20))
+
+    Repo.insert_all("chat_minutes", [
+      %{channel_id: c.id, minute: at(20), messages: 9, chatters: 1}
+    ])
+
+    assert Series.chat(c, half.(20), at(21), :raw).messages == [9]
+
+    # A gap of one microsecond in it: not all of it heard.
+    late = DateTime.add(at(30), 1, :microsecond)
+    covered!(c, "chat", late, late)
+    assert Series.chat(c, at(30), at(31), :raw).messages == [nil]
+  end
+
   test "coverage is the share of the period collected, from when tracking began", %{c: c} do
     c = %{c | tracked_since: at(0)}
     assert_in_delta Series.coverage(c, "api", at(-600), at(60)), 50 / 60, 0.001
