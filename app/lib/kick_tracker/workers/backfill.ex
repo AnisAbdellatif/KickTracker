@@ -633,6 +633,8 @@ defmodule KickTracker.Workers.Backfill do
     |> Enum.map(fn [at, started_at] -> {at, us(started_at)} end)
   end
 
+  # `table` is only ever one of the two literals in `decide/5`'s callers.
+  # sobelow_skip ["SQL.Query"]
   defp have(table, main_id, plan) do
     pad = div(plan.pad, 2)
 
