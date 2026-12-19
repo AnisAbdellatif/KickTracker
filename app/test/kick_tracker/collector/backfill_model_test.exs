@@ -227,18 +227,22 @@ defmodule KickTracker.Collector.BackfillModelTest do
       assert Enum.any?(recorded, fn {a, b} -> a <= x and claim_end <= b end)
     end
 
-    # Complete, from the inputs alone (not the planner's): every reading
-    # the shadow made outside our periods is here once all has settled.
-    if not (cfg.source == "api" and cfg.offline) do
-      for %{op: {:mark, x, true}} <- world.shadow,
-          not ours?.(x, x + 1),
-          do: assert(x in state.readings)
-    end
+    complete!(state, world, cfg, ours?)
 
     for {a, b} <- state.pieces do
       claim_end = min(b + pad, resumes.(a))
       refute ours?.(a, claim_end)
       assert vouched?.(a, claim_end)
+    end
+  end
+
+  # Complete, from the inputs alone (not the planner's): every reading
+  # the shadow made outside our periods is here once all has settled.
+  defp complete!(state, world, cfg, ours?) do
+    if not (cfg.source == "api" and cfg.offline) do
+      for %{op: {:mark, x, true}} <- world.shadow,
+          not ours?.(x, x + 1),
+          do: assert(x in state.readings)
     end
   end
 
