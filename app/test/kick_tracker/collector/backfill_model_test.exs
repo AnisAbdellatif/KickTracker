@@ -165,7 +165,7 @@ defmodule KickTracker.Collector.BackfillModelTest do
 
       cfg.source == "api" and cfg.offline ->
         # Polls with no reading, and no stream.
-        pieces = BackfillPlan.offline(plan, imported, [])
+        pieces = BackfillPlan.offline(plan, imported, [], [])
         state = insert(state, pieces)
         %{state | pieces: Enum.into(pieces, state.pieces, fn {a, b} -> {s(a), s(b)} end)}
 

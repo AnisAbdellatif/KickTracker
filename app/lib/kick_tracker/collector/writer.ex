@@ -193,6 +193,8 @@ defmodule KickTracker.Collector.Writer do
   defp commit(entries, journal_id, state) do
     Repo.transaction(
       fn ->
+        # First, with nothing locked yet (`Ops.lock!/1`).
+        Ops.lock!(for {_, _, _, op} <- entries, do: op)
         last = mark(journal_id)
         todo = Enum.filter(entries, fn {id, _, _, _} -> id > last end)
         terms = terms(state.lease, todo)

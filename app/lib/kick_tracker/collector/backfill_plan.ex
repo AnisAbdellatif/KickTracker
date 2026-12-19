@@ -27,8 +27,9 @@ defmodule KickTracker.Collector.BackfillPlan do
       recording it) is recorded, not copied again; inside a range the
       first backfill imported, our own reading wins over the shadow's
       within half a cadence of it.
-    * **A channel the shadow saw offline** (API: no reading, no stream) is
-      recorded in pieces of closed, settled holes.
+    * **A channel the shadow saw offline** (API: working polls, no stream
+      and no reading within a cadence before) is recorded in pieces of
+      closed, settled holes.
 
   There is no smallest hole: every positive-length piece counts, and an
   empty or inverted range is never produced.
@@ -172,17 +173,22 @@ defmodule KickTracker.Collector.BackfillPlan do
   @doc """
   What to record for a channel the shadow saw offline (the API source:
   working polls and no reading): in each closed, settled hole, every
-  candidate range less what imported periods already vouch for and the
-  shadow's `streams` (`{started_at, ended_at}`, `nil` while live), as the
-  coverage period vouching for it, `{from, max(from, to - pad)}`. A piece
-  shorter than a cadence waits, unless it ends the hole (a later piece
-  would only be shorter).
+  candidate range less what imported periods already vouch for, the
+  shadow's `streams` (`{started_at, ended_at}`, `nil` while live) and the
+  cadence after each of its `readings`, `[t, t + pad)`, as the coverage
+  period vouching for it, `{from, max(from, to - pad)}`. What the poll at
+  `t` says of that cadence is the reading, copied or not: one left out for
+  want of its stream leaves that time a hole, also past the stream's end
+  (a stream ended by a poll ends at its last reading). A piece shorter
+  than a cadence waits, unless it ends the hole (a later piece would only
+  be shorter).
   """
-  @spec offline(t(), [range()], [{DateTime.t(), DateTime.t() | nil}]) :: [range()]
-  def offline(%__MODULE__{pad: pad} = plan, imported, streams) do
+  @spec offline(t(), [range()], [{DateTime.t(), DateTime.t() | nil}], [DateTime.t()]) ::
+          [range()]
+  def offline(%__MODULE__{pad: pad} = plan, imported, streams, readings) do
     taken =
       merge(
-        padded(imported, pad) ++
+        padded(imported ++ for(t <- readings, do: {t, t}), pad) ++
           for({a, b} <- streams, do: {us(a), if(b, do: us(b), else: :infinity)})
       )
 

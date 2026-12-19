@@ -239,8 +239,25 @@ defmodule KickTracker.Stats do
   # --- chat ------------------------------------------------------------------
 
   @doc """
+  Holds, until the caller's transaction ends, the lock on writing the
+  channel's chat minutes, which `write_chat/2` and the backfill's copy
+  take first. `write_chat/2` recounts a minute from its users' rows, and
+  would miss those another transaction hadn't committed yet; the backfill
+  copies a minute only where we have none, which has to stay true until it
+  commits. A transaction that writes other rows too takes it before them
+  (the Writer, `Collector.Ops.lock!/1`): waiting for it with a row locked
+  could have the two wait for each other.
+  """
+  @spec lock_chat!(integer()) :: :ok
+  def lock_chat!(channel_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(4244, hashtext($1::bigint::text))", [channel_id])
+    :ok
+  end
+
+  @doc """
   Writes finished chat minutes, each `%{minute:, stream_id:, users: %{user_id
-  => %{messages:, first_at:, last_at:}}}`, in one transaction:
+  => %{messages:, first_at:, last_at:}}}`, in one transaction, holding
+  the channel's chat lock (`lock_chat!/1`):
   `chat_minute_users` rows (added to, if a late message's minute was
   already written), `chat_minutes` recounted from them, and per-stream
   totals in `chat_stream_users` for minutes inside a stream.
@@ -250,6 +267,8 @@ defmodule KickTracker.Stats do
 
   def write_chat(channel_id, minutes) do
     Repo.transaction(fn ->
+      lock_chat!(channel_id)
+
       user_rows =
         for m <- minutes, {user_id, u} <- m.users do
           %{channel_id: channel_id, minute: m.minute, user_id: user_id, messages: u.messages}
@@ -281,63 +300,75 @@ defmodule KickTracker.Stats do
         )
       end
 
-      stream_rows =
-        for m <- minutes, m.stream_id != nil, {user_id, u} <- m.users do
-          %{
-            stream_id: m.stream_id,
-            user_id: user_id,
-            messages: u.messages,
-            first_at: u.first_at,
-            last_at: u.last_at
-          }
-        end
-        |> merge_stream_rows()
-
-      for chunk <- Enum.chunk_every(stream_rows, 5_000) do
-        Repo.insert_all("chat_stream_users", chunk,
-          on_conflict:
-            from(u in "chat_stream_users",
-              update: [
-                set: [
-                  messages: fragment("? + EXCLUDED.messages", u.messages),
-                  first_at: fragment("LEAST(?, EXCLUDED.first_at)", u.first_at),
-                  last_at: fragment("GREATEST(?, EXCLUDED.last_at)", u.last_at)
-                ]
-              ]
-            ),
-          conflict_target: [:stream_id, :user_id]
-        )
-      end
+      add_stream_users(minutes)
     end)
 
     :ok
   end
 
   @doc """
-  Sets chat minutes' totals, each `%{minute:, stream_id:, messages:,
-  chatters:}`, as counted where they were collected: the backfill copies
-  the shadow's, which still count chatters removed since (§12.7). A row
-  that already says so isn't rewritten.
+  Inserts chat minutes counted elsewhere (the backfill's, from the shadow),
+  each as `write_chat/2` takes it and with its totals as counted there
+  (`messages:`, `chatters:`, which still count chatters removed since,
+  §12.7), in the caller's transaction, which holds `lock_chat!/1`. Only
+  minutes we have no row of: one that is there already is never added to
+  or rewritten, the call raises instead, and the caller's transaction
+  rolls back.
   """
-  @spec write_chat_totals(integer(), [map()]) :: :ok
-  def write_chat_totals(channel_id, minutes) do
-    for m <- minutes do
-      Repo.query!(
-        """
-        INSERT INTO chat_minutes AS c (channel_id, minute, stream_id, messages, chatters)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (channel_id, minute) DO UPDATE SET
-          messages = EXCLUDED.messages,
-          chatters = EXCLUDED.chatters,
-          stream_id = COALESCE(c.stream_id, EXCLUDED.stream_id)
-        WHERE (c.messages, c.chatters) IS DISTINCT FROM (EXCLUDED.messages, EXCLUDED.chatters)
-           OR c.stream_id IS NULL AND EXCLUDED.stream_id IS NOT NULL
-        """,
-        [channel_id, m.minute, m.stream_id, m.messages, m.chatters]
-      )
+  @spec insert_chat(integer(), [map()]) :: :ok
+  def insert_chat(channel_id, minutes) do
+    user_rows =
+      for m <- minutes, {user_id, u} <- m.users do
+        %{channel_id: channel_id, minute: m.minute, user_id: user_id, messages: u.messages}
+      end
+
+    minute_rows =
+      for m <- minutes do
+        %{channel_id: channel_id, minute: m.minute}
+        |> Map.merge(Map.take(m, [:stream_id, :messages, :chatters]))
+      end
+
+    for {table, rows} <- [{"chat_minute_users", user_rows}, {"chat_minutes", minute_rows}],
+        chunk <- Enum.chunk_every(rows, 5_000) do
+      {inserted, _} = Repo.insert_all(table, chunk, on_conflict: :nothing)
+
+      if inserted != length(chunk),
+        do: raise("#{table}: #{length(chunk) - inserted} of the rows to insert are there already")
     end
 
+    add_stream_users(minutes)
     :ok
+  end
+
+  # The per-stream totals of minutes inside a stream, added to.
+  defp add_stream_users(minutes) do
+    stream_rows =
+      for m <- minutes, m.stream_id != nil, {user_id, u} <- m.users do
+        %{
+          stream_id: m.stream_id,
+          user_id: user_id,
+          messages: u.messages,
+          first_at: u.first_at,
+          last_at: u.last_at
+        }
+      end
+      |> merge_stream_rows()
+
+    for chunk <- Enum.chunk_every(stream_rows, 5_000) do
+      Repo.insert_all("chat_stream_users", chunk,
+        on_conflict:
+          from(u in "chat_stream_users",
+            update: [
+              set: [
+                messages: fragment("? + EXCLUDED.messages", u.messages),
+                first_at: fragment("LEAST(?, EXCLUDED.first_at)", u.first_at),
+                last_at: fragment("GREATEST(?, EXCLUDED.last_at)", u.last_at)
+              ]
+            ]
+          ),
+        conflict_target: [:stream_id, :user_id]
+      )
+    end
   end
 
   @doc """

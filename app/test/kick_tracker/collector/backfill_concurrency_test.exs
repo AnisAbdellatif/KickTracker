@@ -26,7 +26,7 @@ defmodule KickTracker.Collector.BackfillConcurrencyTest do
 
   defp pass(opts \\ []) do
     opts = Keyword.merge([now: at(1000), journal: fn -> @empty end], opts)
-    {:ok, summary} = Remote.with_conn(OtherSide.url(), &Backfill.run(&1, opts))
+    {:ok, summary} = Remote.snapshot(OtherSide.url(), &Backfill.run(&1, opts))
     summary
   end
 

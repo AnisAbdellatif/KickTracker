@@ -94,7 +94,7 @@ defmodule KickTracker.Collector.ShadowTest do
     end
 
     defp backfill do
-      {:ok, summary} = Remote.with_conn(OtherSide.url(), &Backfill.run/1)
+      {:ok, summary} = Remote.snapshot(OtherSide.url(), &Backfill.run/1)
       summary
     end
 

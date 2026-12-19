@@ -87,6 +87,22 @@ defmodule KickTracker.Collector.Ops do
 
   defp keep_channels(_single_channel_op, _existing), do: nil
 
+  @doc """
+  Takes, for the caller's transaction, the lock of every channel these
+  operations write chat minutes of (`Stats.lock_chat!/1`), in the
+  channels' order. The Writer calls it first in a batch's transaction: it
+  then never waits for one of these locks with anything else locked, so
+  whoever holds one (the backfill, copying a channel's minutes) can wait
+  for a row of the batch's without the two waiting for each other.
+  """
+  @spec lock!([term()]) :: :ok
+  def lock!(ops) do
+    for id <- Enum.sort(for({:chat, id, _} <- ops, uniq: true, do: id)),
+        do: Stats.lock_chat!(id)
+
+    :ok
+  end
+
   @doc "Applies operations in order, in the caller's transaction if any."
   @spec apply_all!([term()]) :: :ok
   def apply_all!(ops), do: Enum.each(ops, &apply!/1)

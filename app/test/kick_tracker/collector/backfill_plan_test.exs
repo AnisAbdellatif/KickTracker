@@ -42,7 +42,7 @@ defmodule KickTracker.Collector.BackfillPlanTest do
       # Settled up to 23:08:00.75: one reading's claim fits, the next one's doesn't yet.
       assert BackfillPlan.ranges(first) == [r(360, 480.75)]
       assert BackfillPlan.readings(first, samples, [], []) == {[t(392)], [t(392)]}
-      assert BackfillPlan.offline(first, [], []) == []
+      assert BackfillPlan.offline(first, [], [], []) == []
 
       # The next pass looks at the original hole again, not at what is left of it.
       second = plan(ctx.native, ctx.shadow, 60, t(900.75))
@@ -52,9 +52,9 @@ defmodule KickTracker.Collector.BackfillPlanTest do
                {[t(452), t(512)], [t(452), t(512)]}
 
       # Offline, the hole is recorded as one period vouching for it.
-      assert BackfillPlan.offline(second, [], []) == [r(360, 480.46)]
+      assert BackfillPlan.offline(second, [], [], []) == [r(360, 480.46)]
       # Live, what is left between the readings is shorter than a cadence.
-      assert BackfillPlan.offline(second, [r(392, 392), r(452, 452), r(512, 512)], []) == []
+      assert BackfillPlan.offline(second, [r(392, 392), r(452, 452), r(512, 512)], [], []) == []
     end
 
     test "the chat minute 23:08 is copied once settled (four minutes)", ctx do
@@ -127,7 +127,7 @@ defmodule KickTracker.Collector.BackfillPlanTest do
     assert [%{from: from, to: to, ranges: [{a, b}]}] = p.holes
     assert {from, to, a, b} == {us(t(-3540)), us(t(600)), us(t(0)), us(t(600))}
     # Offline: recorded from the lookback start, as far as we can see.
-    assert BackfillPlan.offline(p, [], []) == [r(0, 540)]
+    assert BackfillPlan.offline(p, [], [], []) == [r(0, 540)]
   end
 
   describe "a claim is no larger than its reading" do
@@ -250,18 +250,29 @@ defmodule KickTracker.Collector.BackfillPlanTest do
   describe "offline" do
     test "less the shadow's streams; a piece shorter than a cadence only at the hole's end" do
       p = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(2000))
-      assert BackfillPlan.offline(p, [], [r(100, 200)]) == [r(200, 540)]
-      assert BackfillPlan.offline(p, [], [{t(300), nil}]) == [r(60, 240)]
-      assert BackfillPlan.offline(p, [], [r(100, 570)]) == [r(570, 570)]
-      assert BackfillPlan.offline(p, [r(60, 480)], []) == [r(540, 540)]
-      assert BackfillPlan.offline(p, [r(60, 540)], []) == []
+      assert BackfillPlan.offline(p, [], [r(100, 200)], []) == [r(200, 540)]
+      assert BackfillPlan.offline(p, [], [{t(300), nil}], []) == [r(60, 240)]
+      assert BackfillPlan.offline(p, [], [r(100, 570)], []) == [r(570, 570)]
+      assert BackfillPlan.offline(p, [r(60, 480)], [], []) == [r(540, 540)]
+      assert BackfillPlan.offline(p, [r(60, 540)], [], []) == []
+    end
+
+    test "less the cadence after each of the shadow's readings, copied or not" do
+      p = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(2000))
+      # A stream the shadow ended on a poll ends at its last reading: the
+      # cadence that reading speaks for is not offline.
+      assert BackfillPlan.offline(p, [], [r(90, 120)], [t(120)]) == [r(180, 540)]
+      # A reading in the cadence before the hole speaks for its first seconds.
+      assert BackfillPlan.offline(p, [], [], [t(30)]) == [r(90, 540)]
+      # One past its stream's end (the API lists a stream a few seconds longer).
+      assert BackfillPlan.offline(p, [], [r(100, 200)], [t(205)]) == [r(265, 540)]
     end
 
     test "only closed, settled holes" do
       open = plan([r(-600, 0)], [r(-600, 1000)], 60, t(2000))
-      assert BackfillPlan.offline(open, [], []) == []
+      assert BackfillPlan.offline(open, [], [], []) == []
       unsettled = plan([r(-600, 0), r(600, 1000)], [r(-600, 1000)], 60, t(700))
-      assert BackfillPlan.offline(unsettled, [], []) == []
+      assert BackfillPlan.offline(unsettled, [], [], []) == []
     end
   end
 

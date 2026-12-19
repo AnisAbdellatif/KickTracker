@@ -77,6 +77,47 @@ defmodule KickTracker.Collector.JournalWriterTest do
     assert %{depth: 0} = Journal.stats(:test_journal)
   end
 
+  test "a batch takes its chat locks before it writes anything" do
+    c = channel!()
+    test = self()
+    minute = ~U[2026-09-01 12:00:00Z]
+
+    :ok =
+      Journal.append_to(
+        :test_journal,
+        [
+          sample(c, 0, 1),
+          {:chat, c.id,
+           [
+             %{
+               minute: minute,
+               started_at: nil,
+               users: %{1_234_567 => %{messages: 2, first_at: minute, last_at: minute}}
+             }
+           ]}
+        ],
+        0
+      )
+
+    # The chat locks this session holds, as each operation is applied.
+    writer(
+      apply: fn op ->
+        [[held]] =
+          Repo.query!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 4244 AND pid = pg_backend_pid() AND granted"
+          ).rows
+
+        send(test, {elem(op, 0), held})
+        KickTracker.Collector.Ops.apply!(op)
+      end
+    )
+
+    assert :ok = Writer.drain(:test_writer)
+    # Held already when the first row is written, not only from the chat on.
+    assert_received {:follower_sample, 1}
+    assert_received {:chat, 1}
+  end
+
   test "a database that is away is waited out; nothing is lost" do
     c = channel!()
     :ok = Journal.append_to(:test_journal, [sample(c, 0, 1)], 0)

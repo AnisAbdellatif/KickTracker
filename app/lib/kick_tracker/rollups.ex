@@ -21,6 +21,10 @@ defmodule KickTracker.Rollups do
   # so the 5-minute job, the nightly one and an admin's reprocessing never
   # replace the same hours at once.
   @hourly_lock 7_346_210_001
+  # One computation of a stream's figures at a time (advisory lock class;
+  # the key is the stream's): they are read, then written, and a job that
+  # read before a later one would write its older figures over the newer.
+  @stream_lock 4245
   @long_ms :timer.minutes(30)
 
   # --- stream_stats ----------------------------------------------------------
@@ -36,9 +40,32 @@ defmodule KickTracker.Rollups do
     * hours watched weigh each part's first sample from that part's own
       start, as `hourly_stats` does, so hourly figures add up to the
       stream's.
+
+  Computations of one stream take turns (an advisory lock held from before
+  the first read until the row is written), so the one that started last
+  is the one that stays: what was committed before a job began is in the
+  stream's figures once that job is done, whatever else computes them.
   """
   @spec stream_stats(integer()) :: :ok
   def stream_stats(stream_id) do
+    {:ok, :ok} =
+      Repo.transaction(
+        fn ->
+          Repo.query!(
+            "SELECT pg_advisory_xact_lock($1, hashtext($2::bigint::text))",
+            [@stream_lock, stream_id],
+            timeout: @long_ms
+          )
+
+          compute_stream_stats(stream_id)
+        end,
+        timeout: @long_ms
+      )
+
+    :ok
+  end
+
+  defp compute_stream_stats(stream_id) do
     %{rows: [[channel_id, started_at, ended_at]]} =
       Repo.query!("SELECT channel_id, started_at, ended_at FROM streams WHERE id = $1", [
         stream_id

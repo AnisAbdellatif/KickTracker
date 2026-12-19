@@ -8,7 +8,10 @@ defmodule KickTracker.Workers.Backfill do
   (from our own coverage only) inside what the shadow vouches for and
   settled on both sides, and decides which of the shadow's readings and
   chat minutes to copy. They are inserted here on their natural keys, so
-  a row we have always wins.
+  a row we have always wins. Every read of a pass is of one snapshot of
+  the shadow's database (`Remote.snapshot/2`), so a minute's totals and
+  its chatters are of the same moment; a connection lost on the way is
+  not replaced, and the read that finds it gone ends the pass.
 
   **Streams are our collection's alone.** The pass never inserts, ends,
   reopens or otherwise writes a `streams` or `stream_changes` row, and
@@ -41,18 +44,35 @@ defmodule KickTracker.Workers.Backfill do
   is `from_at = to_at = t`, one chat minute (copied, or observed silence)
   is `from_at = to_at = minute`, consecutive minutes joined. Where the
   shadow saw the channel offline, the API's settled holes are recorded
-  too (working polls and no reading). A category the shadow's readings
-  name and we lack is inserted before the transaction, on its own, and
-  one we have is never rewritten. A chat minute takes the shadow's totals
+  too: working polls, no stream of the shadow's (whether we have it or
+  not) and no reading of its within a cadence before, so the cadence
+  after a reading left out for want of its stream stays a hole with it. A
+  category the shadow's readings name and we lack is inserted before the
+  transaction, each in a statement of its own, and one we have is never
+  rewritten. A second pass over the same input copies, records, rewrites
+  and queues nothing.
+
+  **A chat minute is copied whole, where we have nothing of it, or not at
+  all.** Our own writer recounts a minute from its chatters' rows, so the
+  two never write one channel's minutes at once: the piece takes the
+  privacy lock, then the channel's chat lock (`Stats.lock_chat!/1`, which
+  our writer takes for every channel of a batch before it writes a row),
+  and only then plans, so a deletion, an import or a minute of our own
+  committed meanwhile is in the plan. The minute takes the shadow's totals
   (its chatters removed here left out of the per-user rows, as a deletion
-  leaves ours), planned with the privacy lock held, so a deletion or a
-  restore committed meanwhile is in the plan. A second pass over the same
-  input copies, records, rewrites and queues nothing.
+  leaves ours), and is inserted, never added to: with any of its rows
+  there after all, the piece fails and rolls back. A minute whose
+  chatters' rows on the shadow don't add up to its totals (fewer rows only
+  where chatters were removed there) isn't copied, stays a hole, and is
+  logged.
 
   Each channel and source is applied in a transaction of its own, which
-  takes row locks only on what it inserts (and the key-share locks of its
-  foreign keys, which wait for no write our collection makes); one
-  failing is logged as an error and rolled back, and the others go on.
+  takes row locks only on what it inserts or adds to (a chatter's total
+  in a stream, a user's name), and the key-share locks of its foreign
+  keys, which wait for no write our collection makes; one failing is
+  logged as an error and rolled back, and the others go on. While a chat
+  piece runs, a batch of our writer's with a minute of that channel waits
+  for it, with no row locked: at most the two minutes a piece is given.
   The rollup job for what a piece copied is inserted in that same
   transaction: it exists if and only if the rows do, whatever fails or
   dies afterwards. It names its channel (only that channel's hours are
@@ -60,13 +80,18 @@ defmodule KickTracker.Workers.Backfill do
   outlier window either side of it, where a neighbour's flag or weight
   can change; a follower reading thirty minutes either side; a chat
   minute itself), and every stream a copied reading or minute is of,
-  whose statistics are rebuilt whole. Subscriber readings feed no rollup.
-  The job is tried `@rollup_attempts` times, each wait about twice the
-  last, over some twelve days; one that fails them all is Oban's to show,
-  and `mix kick_tracker.rebuild` the remedy. One its node died under
-  would stay "executing" for good, as nothing here rescues Oban's
-  orphans: each run of this worker makes those of ours available again,
-  an hour past the time `Workers.Reprocess` allows a job.
+  whose statistics are rebuilt whole (computations of one stream take
+  turns, `Rollups.stream_stats/1`: the job that read first can't write
+  over a later one). Subscriber readings feed no rollup. The jobs wait in
+  a queue of their own, `backfill`: a build from before they named their
+  channel would rebuild every channel for each of them, and doesn't run
+  that queue, so after a rollback they wait for a build that does. The
+  job is tried `@rollup_attempts` times, each wait about twice the last,
+  over some twelve days; one that fails them all is Oban's to show, and
+  `mix kick_tracker.rebuild` the remedy. One its node died under would
+  stay "executing" for good, as nothing here rescues Oban's orphans:
+  each run of this worker makes those of this queue available again, an
+  hour past the time `Workers.Reprocess` allows a job.
 
   Failures are counted in the pass's summary (`failed`) and kept on the
   shadow's row (`failed_passes` in a row and `failing_since`, until a pass
@@ -74,15 +99,16 @@ defmodule KickTracker.Workers.Backfill do
   held back by a journal it couldn't ask says so (`blocked`, the
   collectors', `"self"` for ours), and keeps the failure count as it was;
   the alerts raise being held back for a day (`blocked_since`). A read of
-  the shadow that fails ends the pass; what was committed before it stays,
-  with its rollup jobs.
+  the shadow that fails ends the pass (ten minutes for all of them, one
+  for each); what was committed before it stays, with its rollup jobs.
 
   Only what the shadow observes is filled: viewers (from polls),
   subscriber and follower totals, chat. Streams, their ends and their
   title and category changes are never taken from it. Webhook events are
   the receivers' (a backup receiver spools them, §15.2). Removed channels
-  and users stay removed. The shadow's own state is recorded as the
-  `collector_nodes` row `shadow`, for the health page and the alerts.
+  and users stay removed. The shadow's own state, as of the pass's
+  start, is recorded as the `collector_nodes` row `shadow`, for the
+  health page and the alerts.
   """
 
   use Oban.Worker, queue: :kick, max_attempts: 1, unique: [period: 240]
@@ -101,8 +127,10 @@ defmodule KickTracker.Workers.Backfill do
   # Oban's usual maximum: with its backoff (15 + 2^attempt seconds), the
   # last attempt comes twelve days after the first.
   @rollup_attempts 20
-  # Marks the rollup jobs queued here, for `requeue_orphans!/0`.
-  @rollup_tag "backfill"
+  # The rollup jobs' own queue. Not `kick`: `Workers.Reprocess` as it was
+  # before these jobs named their channel would rebuild every channel for
+  # each of them, and a build that old doesn't run this queue.
+  @rollup_queue :backfill
   # How far from a copied viewer reading a figure of another can change
   # (a whole second past the outlier window, which counts in seconds).
   @reach_s Metrics.Outliers.max_gap_s() + 1
@@ -116,7 +144,7 @@ defmodule KickTracker.Workers.Backfill do
         :ok
 
       url ->
-        case Remote.with_conn(url, &run/1) do
+        case Remote.snapshot(url, &run/1) do
           {:ok, summary} ->
             if summary.filled > 0,
               do:
@@ -138,7 +166,8 @@ defmodule KickTracker.Workers.Backfill do
 
   @doc false
   # Public for tests: one pass with a query function on the shadow's
-  # database. Options (test seams): `now:`, and `journal:`, a function
+  # database, `Remote.snapshot/2`'s: every read of the pass has to see one
+  # snapshot. Options (test seams): `now:`, and `journal:`, a function
   # answering like `Journal.pending/0`. Returns `%{filled: n, ...}`;
   # `locked: true` (and nothing filled) when another pass holds the lock.
   def run(shadow, opts \\ []) do
@@ -180,26 +209,24 @@ defmodule KickTracker.Workers.Backfill do
     # Collectors whose journal is unknown: what they hold back waits.
     blocked = if(journal == :unavailable, do: ["self"], else: []) ++ elem(others, 1)
 
+    ctx = Map.put(ctx, :theirs, shadow_periods(shadow, ctx.lookback))
+
     {filled, failed, lacking} =
-      Remote.snapshot(shadow, fn ->
-        ctx = Map.put(ctx, :theirs, shadow_periods(shadow, ctx.lookback))
+      for {shadow_id, main_id} <- channel_map(shadow),
+          source <- ["api", "subscribers", "followers", "chat"],
+          reduce: {0, 0, %{}} do
+        {n, f, lacking} ->
+          case fill(ctx, source, shadow_id, main_id) do
+            {:ok, k, 0} ->
+              {n + k, f, lacking}
 
-        for {shadow_id, main_id} <- channel_map(shadow),
-            source <- ["api", "subscribers", "followers", "chat"],
-            reduce: {0, 0, %{}} do
-          {n, f, lacking} ->
-            case fill(ctx, source, shadow_id, main_id) do
-              {:ok, k, 0} ->
-                {n + k, f, lacking}
+            {:ok, k, skipped} ->
+              {n + k, f, Map.update(lacking, main_id, skipped, &(&1 + skipped))}
 
-              {:ok, k, skipped} ->
-                {n + k, f, Map.update(lacking, main_id, skipped, &(&1 + skipped))}
-
-              :failed ->
-                {n, f + 1, lacking}
-            end
-        end
-      end)
+            :failed ->
+              {n, f + 1, lacking}
+          end
+      end
 
     skipped = lacking |> Map.values() |> Enum.sum()
     prev = last_backfill()
@@ -352,9 +379,14 @@ defmodule KickTracker.Workers.Backfill do
           {:ok, {n, skipped}} =
             Repo.transaction(
               fn ->
-                # Chat: whatever a deletion or an import commits while we
-                # wait for the lock is in the plan.
-                if source == "chat", do: Privacy.lock!()
+                # Chat: whatever a deletion, an import or our own writer
+                # commits while we wait for the locks is in the plan, and
+                # none of them writes the channel's minutes until we commit.
+                if source == "chat" do
+                  Privacy.lock!()
+                  Stats.lock_chat!(main_id)
+                end
+
                 plan = plan.()
 
                 if BackfillPlan.ranges(plan) == [] do
@@ -394,27 +426,36 @@ defmodule KickTracker.Workers.Backfill do
   # --- reading the shadow: one query a table, for all the ranges ----------------
 
   defp read(shadow, "api", shadow_id, _main_id, ranges) do
-    each = fn sql -> shadow.(sql, [shadow_id | unzip(ranges)]) end
+    params = [shadow_id | unzip(ranges)]
 
     %{
+      # With the cadence before each range: a reading there speaks for the
+      # range's first seconds (`BackfillPlan.offline/4`), though it is
+      # outside the range and never copied.
       samples:
-        each.("""
-        SELECT v.observed_at, v.viewers, v.category_id, s.started_at, c.name, c.first_seen_at
-        FROM viewer_samples v
-        JOIN streams s ON s.id = v.stream_id
-        LEFT JOIN categories c ON c.id = v.category_id
-        JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
-          ON v.observed_at >= r.a AND v.observed_at < r.b
-        WHERE v.channel_id = $1
-        """),
+        shadow.(
+          """
+          SELECT DISTINCT v.observed_at, v.viewers, v.category_id, s.started_at, c.name, c.first_seen_at
+          FROM viewer_samples v
+          JOIN streams s ON s.id = v.stream_id
+          LEFT JOIN categories c ON c.id = v.category_id
+          JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
+            ON v.observed_at >= r.a - $4::bigint * interval '1 second' AND v.observed_at < r.b
+          WHERE v.channel_id = $1
+          """,
+          params ++ [Health.pad_s("api")]
+        ),
       # Only to tell where the shadow saw the channel offline: never copied.
       streams:
-        each.("""
-        SELECT DISTINCT s.started_at, s.ended_at FROM streams s
-        JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
-          ON s.started_at < r.b AND (s.ended_at IS NULL OR s.ended_at >= r.a)
-        WHERE s.channel_id = $1
-        """)
+        shadow.(
+          """
+          SELECT DISTINCT s.started_at, s.ended_at FROM streams s
+          JOIN unnest($2::timestamptz[], $3::timestamptz[]) r(a, b)
+            ON s.started_at < r.b AND (s.ended_at IS NULL OR s.ended_at >= r.a)
+          WHERE s.channel_id = $1
+          """,
+          params
+        )
     }
   end
 
@@ -478,7 +519,8 @@ defmodule KickTracker.Workers.Backfill do
         Map.new(minutes, fn [m, messages, chatters, started_at] ->
           {us(m), {m, messages, chatters, started_at}}
         end),
-      chatters: Enum.group_by(chatters, &us(hd(&1)))
+      # Every minute asked for has an entry, empty with no rows.
+      chatters: Map.merge(Map.new(wanted, &{us(&1), []}), Enum.group_by(chatters, &us(hd(&1))))
     }
   end
 
@@ -542,7 +584,14 @@ defmodule KickTracker.Workers.Backfill do
       )
     )
 
-    offline = BackfillPlan.offline(plan, imported, for([a, b] <- data.streams, do: {a, b}))
+    offline =
+      BackfillPlan.offline(
+        plan,
+        imported,
+        for([a, b] <- data.streams, do: {a, b}),
+        for([at | _] <- data.samples, do: at)
+      )
+
     covered!(main_id, "api", Enum.map(cover, &{&1, &1}) ++ offline)
 
     %{
@@ -620,6 +669,29 @@ defmodule KickTracker.Workers.Backfill do
           do: k
 
     {waiting, minutes} = Enum.split_with(candidates, &MapSet.member?(lacking, us(&1)))
+
+    # A minute is copied whole or not at all: one whose rows don't add up
+    # to its totals stays a hole.
+    {torn, minutes} =
+      Enum.split_with(minutes, fn m ->
+        k = us(m)
+
+        case data.minutes[k] do
+          {_, messages, chatters, _} when not is_map_key(local, k) ->
+            not whole?(messages, chatters, data.chatters[k])
+
+          _ ->
+            false
+        end
+      end)
+
+    if torn != [],
+      do:
+        Logger.warning(
+          "backfill: #{length(torn)} chat minute(s) of channel #{main_id} not copied: " <>
+            "the shadow's rows of their chatters don't add up to their totals"
+        )
+
     shadow = for {_, {m, messages, _, _}} <- data.minutes, into: %{}, do: {m, messages}
 
     {copy, runs} =
@@ -654,13 +726,7 @@ defmodule KickTracker.Workers.Backfill do
         }
       end
 
-    Stats.write_chat(main_id, Enum.map(copied, &Map.take(&1, [:minute, :stream_id, :users])))
-
-    Stats.write_chat_totals(
-      main_id,
-      Enum.map(copied, &Map.take(&1, [:minute, :stream_id, :messages, :chatters]))
-    )
-
+    Stats.insert_chat(main_id, copied)
     KickUsers.upsert(Enum.flat_map(copied, & &1.names))
     covered!(main_id, "chat", runs)
 
@@ -670,6 +736,18 @@ defmodule KickTracker.Workers.Backfill do
       spans: for(m <- copy, do: {m, DateTime.add(m, 60)}),
       streams: for(%{stream_id: id} <- copied, id != nil, uniq: true, do: id)
     }
+  end
+
+  # A minute's rows on the shadow against its totals: one row a chatter,
+  # or fewer where chatters were removed there, whose messages (one each
+  # at least) the totals still count. No rows at all for a minute that
+  # was ours when the shadow was read: its chatters weren't asked for.
+  defp whole?(_messages, _chatters, nil), do: false
+
+  defp whole?(messages, chatters, users) do
+    gone = chatters - length(users)
+    sum = Enum.sum_by(users, fn [_, _, n | _] -> n end)
+    if gone == 0, do: sum == messages, else: gone > 0 and sum + gone <= messages
   end
 
   # Our streams among those starting at `starts`: their ids, by start.
@@ -687,17 +765,18 @@ defmodule KickTracker.Workers.Backfill do
     end
   end
 
-  # The categories the shadow's readings name, where we lack them: on
-  # their own before the transaction (no row locked while another is
-  # waited for), and one we have is left as it is.
+  # The categories the shadow's readings name, where we lack them, before
+  # the transaction and each in a statement of its own, in id order: none
+  # is held while another is waited for, whatever order the Writer upserts
+  # them in. One we have is left as it is.
   defp categories!(samples) do
     rows =
       for [_, _, id, _, name, first_seen_at] <- samples,
           id != nil and name != nil,
           do: %{id: id, name: name, first_seen_at: first_seen_at, updated_at: first_seen_at}
 
-    rows = Enum.uniq_by(rows, & &1.id)
-    if rows != [], do: Repo.insert_all("categories", rows, on_conflict: :nothing)
+    for row <- rows |> Enum.uniq_by(& &1.id) |> Enum.sort_by(& &1.id),
+        do: Repo.insert_all("categories", [row], on_conflict: :nothing)
   end
 
   defp decide(plan, rows, table, main_id, ctx) do
@@ -781,13 +860,13 @@ defmodule KickTracker.Workers.Backfill do
       "to" => DateTime.to_iso8601(to),
       "stream_ids" => streams
     }
-    |> Reprocess.new(max_attempts: @rollup_attempts, tags: [@rollup_tag])
+    |> Reprocess.new(queue: @rollup_queue, max_attempts: @rollup_attempts)
     |> Oban.insert!()
   end
 
   # A job whose node died under it stays "executing": Oban's Lifeline isn't
   # run here (not every worker has a timeout to tell a dead job from a slow
-  # one). `Reprocess` has one, so a rollup job of ours still executing an
+  # one). `Reprocess` has one, so a job of our queue still executing an
   # hour past it isn't running, and is made available again, with an
   # attempt left if that was its last. Oban's timestamps are UTC without a
   # zone.
@@ -800,9 +879,9 @@ defmodule KickTracker.Workers.Backfill do
         """
         UPDATE oban_jobs
         SET state = 'available', max_attempts = GREATEST(max_attempts, attempt + 1)
-        WHERE state = 'executing' AND worker = $1 AND $2 = ANY(tags) AND attempted_at < $3
+        WHERE state = 'executing' AND queue = $1 AND attempted_at < $2
         """,
-        [inspect(Reprocess), @rollup_tag, before]
+        [to_string(@rollup_queue), before]
       )
 
     if n > 0, do: Logger.warning("backfill: #{n} rollup job(s) left executing, queued again")
