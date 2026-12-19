@@ -861,6 +861,100 @@ defmodule KickTracker.Collector.BackfillRaceTest do
     end)
   end
 
+  test "the flags a pass's job refreshes for the hours wait their turn behind a rollup job computing the same stream: the hour's peak and the stream's agree",
+       %{c: c, sc: sc} do
+    # Four days back by the time of the pass: no nightly job computes it again.
+    id =
+      unboxed(fn ->
+        id = stream!(c, at(-1200), at(600))
+        # 500 between two readings of 100: flagged, and so no peak.
+        samples!(c, id, [{at(0), 100}, {at(60), 500}, {at(180), 100}])
+        covered!(c, "api", at(0), at(60))
+        covered!(c, "api", at(180), at(600))
+        Rollups.stream_stats(id)
+        Rollups.hourly(at(0), at(600))
+        id
+      end)
+
+    # The shadow's reading in our hole: 450, next to which 500 is no outlier.
+    [[ss]] =
+      OtherSide.query!(
+        "INSERT INTO streams (channel_id, started_at) VALUES ($1, $2) RETURNING id",
+        [sc, at(-1200)]
+      )
+
+    OtherSide.query!(
+      "INSERT INTO coverage (channel_id, source, from_at, to_at, ok) VALUES ($1, 'api', $2, $3, true)",
+      [sc, at(0), at(600)]
+    )
+
+    OtherSide.query!(
+      "INSERT INTO viewer_samples (channel_id, observed_at, stream_id, viewers) VALUES ($1, $2, $3, 450)",
+      [sc, at(120), ss]
+    )
+
+    # The stream's peak, the hour's, the flags and the readings.
+    figures = fn ->
+      unboxed(fn ->
+        Repo.query!(
+          """
+          SELECT (SELECT peak_viewers FROM stream_stats WHERE stream_id = $1),
+                 (SELECT peak_viewers FROM hourly_stats WHERE channel_id = $2 AND hour = $3),
+                 (SELECT count(*) FROM viewer_flags WHERE channel_id = $2),
+                 (SELECT count(*) FROM viewer_samples WHERE channel_id = $2)
+          """,
+          [id, c.id, at(0)]
+        ).rows
+      end)
+    end
+
+    assert figures.() == [[100, 100, 1, 3]]
+    parent = self()
+
+    :ok =
+      :telemetry.attach(
+        __MODULE__,
+        [:kick_tracker, :repo, :query],
+        &__MODULE__.stall_counts/4,
+        parent
+      )
+
+    on_exit(fn -> :telemetry.detach(__MODULE__) end)
+
+    # A rollup job computing the stream, held once it has read the three
+    # readings and written their flag again, not yet committed.
+    first =
+      Task.async(fn ->
+        unboxed(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(parent, {:first, backend})
+          Process.put(:stalled, true)
+          Rollups.stream_stats(id)
+        end)
+      end)
+
+    assert_receive {:first, backend}, 5000
+    assert_receive :read_counts, 5000
+    assert %{failed: 0, filled: 1} = unboxed(fn -> pass(4 * 86_400) end)
+
+    [[args]] =
+      unboxed(fn ->
+        Repo.query!("SELECT args FROM oban_jobs WHERE worker = $1", [inspect(Reprocess)]).rows
+      end)
+
+    # The pass's job: the hours (their flags first), then the stream.
+    second = Task.async(fn -> unboxed(fn -> Reprocess.perform(%Oban.Job{args: args}) end) end)
+    waited_for = unboxed(fn -> blocked_by(backend) end)
+    send(first.pid, :resume)
+    assert :ok == Task.await(first)
+    assert :ok == Task.await(second)
+
+    # No flag left from the three readings: 500 is the peak, of both.
+    assert figures.() == [[500, 500, 0, 4]]
+    # The flags' refresh waited for the stream's lock, as the stream's figures do.
+    assert waited_for =~ "pg_advisory_xact_lock"
+  end
+
   test "a rollup job claimed while a pass runs doesn't cost the pass its span", %{c: c, sc: sc} do
     old = -5 * 86_400
 

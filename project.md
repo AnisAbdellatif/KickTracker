@@ -1459,10 +1459,13 @@ channel_events     (id, channel_id, occurred_at,
   collide; computations of one stream's `stream_stats` take turns too
   (a lock per stream, from before the first read to the write), so the
   one that began last, having read everything committed before it, is
-  the one that stays. A rebuilt hour flags the readings of every stream with a
-  reading in it, whatever the stream's start and end say (a reading can
-  lie past its stream's end: the API's lag, or one copied from the
-  shadow), so the hours and the stream agree on its peak.
+  the one that stays. A rebuild of hours first flags the readings of
+  every stream with a reading in them, whatever the stream's start and
+  end say (a reading can lie past its stream's end: the API's lag, or
+  one copied from the shadow), each stream under that same lock and in
+  a transaction of its own, before the hours are replaced: so the hours
+  and the stream agree on its peak, and no flag made from fewer
+  readings outlives one made from more.
 - **Not continuous aggregates**, as first planned: hours watched weights
   each sample by the time since the previous one (capped at 75s), which
   needs a window function a continuous aggregate can't run, and TimescaleDB

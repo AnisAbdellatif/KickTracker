@@ -21,9 +21,10 @@ defmodule KickTracker.Rollups do
   # so the 5-minute job, the nightly one and an admin's reprocessing never
   # replace the same hours at once.
   @hourly_lock 7_346_210_001
-  # One computation of a stream's figures at a time (advisory lock class;
-  # the key is the stream's): they are read, then written, and a job that
-  # read before a later one would write its older figures over the newer.
+  # One computation of a stream's flags and figures at a time (advisory
+  # lock class; the key is the stream's): they are read, then written, and
+  # a job that read before a later one would write its older ones over the
+  # newer. `stream_stats/1` and the flags `hourly/3` writes both take it.
   @stream_lock 4245
   @long_ms :timer.minutes(30)
 
@@ -41,14 +42,19 @@ defmodule KickTracker.Rollups do
       start, as `hourly_stats` does, so hourly figures add up to the
       stream's.
 
-  Computations of one stream take turns (an advisory lock held from before
-  the first read until the row is written), so the one that started last
-  is the one that stays: what was committed before a job began is in the
-  stream's figures once that job is done, whatever else computes them.
+  Computations of one stream take turns (`locked/2`), so the one that
+  started last is the one that stays: what was committed before a job
+  began is in the stream's figures once that job is done, whatever else
+  computes them.
   """
   @spec stream_stats(integer()) :: :ok
-  def stream_stats(stream_id) do
-    {:ok, :ok} =
+  def stream_stats(stream_id), do: locked(stream_id, fn -> compute_stream_stats(stream_id) end)
+
+  # Runs `fun` in a transaction of its own holding the stream's lock: from
+  # before it reads the stream's readings until what it wrote from them is
+  # committed, nothing else computes that stream's flags or figures.
+  defp locked(stream_id, fun) do
+    {:ok, result} =
       Repo.transaction(
         fn ->
           Repo.query!(
@@ -57,12 +63,12 @@ defmodule KickTracker.Rollups do
             timeout: @long_ms
           )
 
-          compute_stream_stats(stream_id)
+          fun.()
         end,
         timeout: @long_ms
       )
 
-    :ok
+    result
   end
 
   defp compute_stream_stats(stream_id) do
@@ -200,7 +206,10 @@ defmodule KickTracker.Rollups do
   # Every stream with a reading in the hours rebuilt, whatever its start
   # and end say: a reading may lie past its stream's end (the API lists a
   # stream for a few seconds after it ends; one copied from the shadow,
-  # project.md §10.5), and the peaks read its flag all the same.
+  # project.md §10.5), and the peaks read its flag all the same. Each in
+  # its turn with the stream's other computations (`locked/2`): flags
+  # `stream_stats/1` made from fewer readings, and hadn't committed yet,
+  # would otherwise outlive the ones written here.
   defp flag_range(from, to, channel_id) do
     Repo.query!(
       """
@@ -212,16 +221,18 @@ defmodule KickTracker.Rollups do
       timeout: @long_ms
     ).rows
     |> Enum.each(fn [stream_id, channel_id] ->
-      samples =
-        Repo.all(
-          from(v in "viewer_samples",
-            where: v.channel_id == ^channel_id and v.stream_id == ^stream_id,
-            select: {type(v.observed_at, :utc_datetime_usec), v.viewers}
-          ),
-          timeout: @long_ms
-        )
+      locked(stream_id, fn ->
+        samples =
+          Repo.all(
+            from(v in "viewer_samples",
+              where: v.channel_id == ^channel_id and v.stream_id == ^stream_id,
+              select: {type(v.observed_at, :utc_datetime_usec), v.viewers}
+            ),
+            timeout: @long_ms
+          )
 
-      flag_outliers(channel_id, [stream_id], samples)
+        flag_outliers(channel_id, [stream_id], samples)
+      end)
     end)
   end
 
@@ -330,7 +341,9 @@ defmodule KickTracker.Rollups do
   from the one containing `from` to the one containing `to`, both
   included. Rows are replaced, so recomputing is always safe, also while
   another rebuild of overlapping hours runs (they take turns on an
-  advisory lock, and rows are upserted).
+  advisory lock, and rows are upserted). The flags the peaks leave out are
+  recomputed first, a stream at a time and each in a transaction of its
+  own, taking turns with that stream's `stream_stats/1`.
 
   Viewer figures leave excluded streams out (`excluded_streams`); follows,
   chat and support count everything that happened in the channel.
@@ -341,13 +354,15 @@ defmodule KickTracker.Rollups do
     from = truncate_hour(from)
     to = to |> truncate_hour() |> DateTime.add(3600)
 
+    # The peaks below leave flagged readings out: flag first. Outside the
+    # transaction, so one stream's lock is held at a time, however many
+    # streams the hours hold.
+    flag_range(from, to, channel_id)
+
     {:ok, :ok} =
       Repo.transaction(
         fn ->
           Repo.query!("SELECT pg_advisory_xact_lock($1)", [@hourly_lock], timeout: @long_ms)
-
-          # The peaks below leave flagged readings out: flag first.
-          flag_range(from, to, channel_id)
 
           Repo.query!(
             "DELETE FROM hourly_stats WHERE hour >= $1 AND hour < $2 AND ($3::bigint IS NULL OR channel_id = $3)",
