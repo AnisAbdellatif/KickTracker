@@ -762,7 +762,9 @@ coverage, usernames, processed marks, learnt channel ids and slugs) is an
 - In batches, oldest first, one transaction per batch, which also moves
   this journal's high-water mark (`collector_journal_marks`): **exactly
   once**, even if the process dies between the commit and the journal
-  delete.
+  delete. A batch with chat minutes first takes those channels' chat
+  locks, with nothing else locked: the shadow's backfill copies a
+  channel's minutes under the same lock (§10.5).
 - The database away (refused, restarting, a lock timeout during a
   migration) is waited out with backoff up to 30s; nothing is lost, and a
   collector restarted meanwhile finds its journal where it left it.
@@ -999,8 +1001,9 @@ already running.
     - a title or category change during a hole is dated when the
       collection saw it (or exactly, by Kick's metadata event); copied
       readings keep the category the shadow read with them (one we lack
-      is added to `categories`, on its own before the transaction; one
-      we have is never rewritten).
+      is added to `categories` before the transaction, each in a
+      statement of its own, in id order, so none is held while another
+      is waited for; one we have is never rewritten).
   - **Readings** (viewers, subscribers, followers): each shadow reading
     whose key the primary lacks is copied, with a coverage period of its
     own (`from_at = to_at = observed_at`, `collector = 'shadow'`), when
@@ -1010,9 +1013,14 @@ already running.
     inside a range the first backfill imported, a shadow reading within
     half a cadence of one of ours of the same stream is the same poll
     and isn't copied. Time the shadow saw the channel offline through
-    (API: no reading, no stream of its own) is recorded in pieces of
-    closed, settled holes, less what is already recorded; a piece
-    shorter than a cadence waits unless it ends the hole.
+    (API: working polls, no stream of its own, whether the primary has
+    it or not, and no reading of its own within a cadence before) is
+    recorded in pieces of closed, settled holes, less what is already
+    recorded; a piece shorter than a cadence waits unless it ends the
+    hole. What a poll says of the cadence after it is its reading,
+    copied or not: the cadence after a reading left out for want of its
+    stream stays a hole with it, also past that stream's end (a stream
+    the shadow ended on a poll ends at its last reading).
   - **Chat** goes by whole minutes inside a hole: a shadow minute the
     primary has no row for is copied, into the stream the shadow counts
     it in when the primary has that stream, with none when the shadow
@@ -1021,23 +1029,42 @@ already running.
     side's row is recorded as heard (no count row), and revisited on
     later passes in case the shadow's row arrives. A minute the primary
     has a row for is never copied, and recorded only when its count is
-    the shadow's. A copied minute takes the shadow's totals, without the
-    per-user rows of chatters removed here, as a deletion leaves a
-    minute of the primary's (§12.7). Chat is planned under the lock
-    `Privacy.delete` takes (an import takes it too), so a deletion or a
-    restore committed meanwhile is in the plan.
+    the shadow's. **A minute is copied whole, where the primary has
+    nothing of it, or not at all.** It takes the shadow's totals,
+    without the per-user rows of chatters removed here, as a deletion
+    leaves a minute of the primary's (§12.7), and its rows are inserted,
+    never added to: with any of them there after all, the piece fails
+    and is rolled back. The collection's own chat write recounts a
+    minute from its chatters' rows, so the two never write one channel's
+    minutes at once: a chat piece takes the lock `Privacy.delete` takes
+    (an import takes it too), then the channel's chat lock, which the
+    collection's writer holds while it writes a batch with a minute of
+    that channel, and only then plans, so a deletion, a restore or a
+    minute of our own committed meanwhile is in the plan. A minute whose
+    chatters' rows on the shadow don't add up to its totals (fewer rows
+    only where chatters were removed there, whom the totals still count)
+    is not copied, stays a hole, and is logged.
   - **Passes** run one at a time (an advisory lock, on a connection of
     its own: a pass that dies frees it) and read the shadow in one
-    read-only snapshot, one query per table for each channel and source.
-    Each channel and source is then applied in its own local
-    transaction: plan again, insert on the natural keys (what the
-    primary has always wins), record coverage, queue the rollups. It
-    locks only what it inserts, and its foreign keys' key-share locks,
-    which wait for no write the collection makes; the chat tables are
-    written in the collection's own order. One that fails is rolled
-    back and logged as an error, and the others go on; a read of the
-    shadow that fails ends the pass, what was committed before it
-    staying. A pass over unchanged input writes nothing.
+    read-only snapshot, one query per table for each channel and source:
+    one transaction on one connection, so a minute's totals and its
+    chatters are of the same moment. A connection lost on the way is not
+    replaced (a new one would read a later state): the read that finds
+    it gone ends the pass, as does any read that fails or takes more
+    than a minute (ten minutes for a pass's reads in all), what was
+    committed before it staying. Each channel and source is then applied
+    in its own local transaction: plan again, insert on the natural keys
+    (what the primary has always wins), record coverage, queue the
+    rollups. It takes row locks only on what it inserts or adds to (a
+    chatter's total in a stream, a user's name), and its foreign keys'
+    key-share locks, which wait for no write the collection makes. While
+    a chat piece runs, a batch of the collection's writer with a minute
+    of that channel waits for it (about a second for 100 000 chatter
+    rows, at most the two minutes a piece is given); the writer takes a
+    batch's chat locks first, with nothing else locked, so the two can't
+    wait for each other. A piece that fails is rolled back and logged as
+    an error, and the others go on. A pass over unchanged input writes
+    nothing.
   - **Rollups**: the job for what a channel and source copied is
     inserted **in that same transaction**, so it exists exactly when the
     rows do, whatever fails or dies afterwards (`Workers.Reprocess`,
@@ -1047,13 +1074,20 @@ already running.
     for a follower reading 30 minutes either side; a chat minute itself:
     never a stream's start, at most the 7 days when one pass copies at
     both ends of them) and every stream a copied reading or minute is
-    of, whose statistics are rebuilt whole (§12.6). Subscriber readings
-    feed no rollup. The job is tried up to 20 times, each wait about
-    twice the last, over some twelve days. One left "executing" by a
-    node that died would never run again (nothing else here rescues
-    Oban's orphans): each run of the backfill makes its own such jobs
-    available again once they are an hour past the two hours a
-    `Reprocess` job may take.
+    of, whose statistics are rebuilt whole (§12.6), one computation of a
+    stream at a time, whatever starts it (these jobs, the five-minute
+    and nightly rollups, an admin's reprocessing): of two at once, the
+    one that read first could write its figures over the other's.
+    Subscriber readings feed no rollup. The jobs run one at a time in a
+    queue of their own, `backfill`: `Reprocess` as it was before these
+    jobs named their channel rebuilds every channel for each of them,
+    and a build that old doesn't run this queue, so after a rollback to
+    one they wait, untouched, for a build that does. The job is tried up
+    to 20 times, each wait about twice the last, over some twelve days.
+    One left "executing" by a node that died would never run again
+    (nothing else here rescues Oban's orphans): each run of the backfill
+    makes such jobs of that queue available again once they are an hour
+    past the two hours a `Reprocess` job may take.
   - The raw chat series shows 0 for a minute without a row only when
     coverage heard all of that minute, to the microsecond, and it is
     over, wherever the query starts or ends (§13.4).
@@ -1069,11 +1103,22 @@ already running.
     heard and quiet, for which the shadow later shows a row of a stream
     we lack, reads as quiet until that stream is ours. A rollup job that
     fails all its attempts is Oban's to show; `mix kick_tracker.rebuild`
-    over the range is the remedy.
-- **Health**: the backfill records the shadow's leader heartbeat as the
-  `collector_nodes` row `shadow`; an alert fires when it hasn't been seen
-  collecting for 15 minutes (a shadow that can't be read shows this
-  way), when three passes in a row had a source fail
+    over the range is the remedy. After a rollback to a build from
+    before the `backfill` queue, the jobs in it wait, and what they are
+    for keeps its old hours and stream statistics until a build that
+    runs the queue leads again (the last two days are rebuilt nightly
+    whatever the build). A chat piece that needs more than its two
+    minutes fails on every pass, and each time holds back the
+    collection's writer for as long, when a batch has a minute of that
+    channel (nothing is lost: the journal keeps it). The shadow's
+    heartbeat is recorded as the pass's snapshot has it, at the pass's
+    start: two passes in a row of more than five minutes each can raise
+    the alert for a shadow not seen collecting while it is.
+- **Health**: the backfill records the shadow's leader heartbeat, as of
+  the pass's start, as the `collector_nodes` row `shadow`; an alert
+  fires when it hasn't been seen collecting for 15 minutes (a shadow
+  that can't be read shows this way), when three passes in a row had a
+  source fail
   (`last_backfill.failed_passes` on that row), or when passes have been
   held back for a day by a journal they couldn't ask
   (`last_backfill.blocked_since`; a held-back pass leaves the failure
@@ -1400,7 +1445,10 @@ channel_events     (id, channel_id, occurred_at,
   `mix kick_tracker.rebuild` for any range (by default from the earliest
   raw fact of any kind). Rebuilds of `hourly_stats` take turns on an
   advisory lock and upsert their rows, so overlapping ones never
-  collide. A rebuilt hour flags the readings of every stream with a
+  collide; computations of one stream's `stream_stats` take turns too
+  (a lock per stream, from before the first read to the write), so the
+  one that began last, having read everything committed before it, is
+  the one that stays. A rebuilt hour flags the readings of every stream with a
   reading in it, whatever the stream's start and end say (a reading can
   lie past its stream's end: the API's lag, or one copied from the
   shadow), so the hours and the stream agree on its peak.
