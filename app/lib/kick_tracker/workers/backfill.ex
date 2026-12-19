@@ -61,9 +61,12 @@ defmodule KickTracker.Workers.Backfill do
   can change; a follower reading thirty minutes either side; a chat
   minute itself), and every stream a copied reading or minute is of,
   whose statistics are rebuilt whole. Subscriber readings feed no rollup.
-  The job is tried `@rollup_attempts` times over some hours; one that
-  fails them all is Oban's to show, and `mix kick_tracker.rebuild` the
-  remedy.
+  The job is tried `@rollup_attempts` times, each wait about twice the
+  last, over some twelve days; one that fails them all is Oban's to show,
+  and `mix kick_tracker.rebuild` the remedy. One its node died under
+  would stay "executing" for good, as nothing here rescues Oban's
+  orphans: each run of this worker makes those of ours available again,
+  an hour past the time `Workers.Reprocess` allows a job.
 
   Failures are counted in the pass's summary (`failed`) and kept on the
   shadow's row (`failed_passes` in a row and `failing_since`, until a pass
@@ -95,13 +98,19 @@ defmodule KickTracker.Workers.Backfill do
   @settle_s %{"api" => 120, "subscribers" => 120, "followers" => 120, "chat" => 240}
   # One pass at a time, across nodes (advisory lock class, key).
   @lock {4243, 1}
-  @rollup_attempts 10
+  # Oban's usual maximum: with its backoff (15 + 2^attempt seconds), the
+  # last attempt comes twelve days after the first.
+  @rollup_attempts 20
+  # Marks the rollup jobs queued here, for `requeue_orphans!/0`.
+  @rollup_tag "backfill"
   # How far from a copied viewer reading a figure of another can change
   # (a whole second past the outlier window, which counts in seconds).
   @reach_s Metrics.Outliers.max_gap_s() + 1
 
   @impl Oban.Worker
   def perform(_job) do
+    requeue_orphans!()
+
     case Collector.config(:shadow_database_url) do
       nil ->
         :ok
@@ -772,8 +781,31 @@ defmodule KickTracker.Workers.Backfill do
       "to" => DateTime.to_iso8601(to),
       "stream_ids" => streams
     }
-    |> Reprocess.new(max_attempts: @rollup_attempts)
+    |> Reprocess.new(max_attempts: @rollup_attempts, tags: [@rollup_tag])
     |> Oban.insert!()
+  end
+
+  # A job whose node died under it stays "executing": Oban's Lifeline isn't
+  # run here (not every worker has a timeout to tell a dead job from a slow
+  # one). `Reprocess` has one, so a rollup job of ours still executing an
+  # hour past it isn't running, and is made available again, with an
+  # attempt left if that was its last. Oban's timestamps are UTC without a
+  # zone.
+  defp requeue_orphans! do
+    dead_ms = Reprocess.timeout(nil) + :timer.hours(1)
+    before = DateTime.utc_now() |> DateTime.add(-dead_ms, :millisecond) |> DateTime.to_naive()
+
+    %{num_rows: n} =
+      Repo.query!(
+        """
+        UPDATE oban_jobs
+        SET state = 'available', max_attempts = GREATEST(max_attempts, attempt + 1)
+        WHERE state = 'executing' AND worker = $1 AND $2 = ANY(tags) AND attempted_at < $3
+        """,
+        [inspect(Reprocess), @rollup_tag, before]
+      )
+
+    if n > 0, do: Logger.warning("backfill: #{n} rollup job(s) left executing, queued again")
   end
 
   defp hull(spans) do

@@ -1393,6 +1393,65 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert length(jobs()) == 3
     end
 
+    test "a rollup job its node died under is queued again by the next run, and rebuilds",
+         %{c: c, sc: sc, ss: ss} do
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
+      for s <- [60, 120, 180], do: shadow_sample!(sc, ss, s, 100)
+      assert %{filled: 3} = pass(900)
+
+      # Someone else's job of the same worker, which isn't ours to judge.
+      Oban.insert!(
+        Reprocess.new(%{
+          "kind" => "rollups",
+          "from" => DateTime.to_iso8601(at(0)),
+          "to" => DateTime.to_iso8601(at(600))
+        })
+      )
+
+      ours = fn ->
+        Repo.query!(
+          "SELECT state, attempt, max_attempts FROM oban_jobs WHERE 'backfill' = ANY(tags)"
+        ).rows
+      end
+
+      assert ours.() == [["available", 0, 20]]
+
+      # Oban had every job executing when its node died, `ago` seconds back.
+      die = fn attempt, ago ->
+        Repo.query!(
+          "UPDATE oban_jobs SET state = 'executing', attempt = LEAST($1, max_attempts), attempted_at = $2",
+          [attempt, NaiveDateTime.add(NaiveDateTime.utc_now(), -ago)]
+        )
+      end
+
+      # Within the two hours a job may take, and the hour after, it may be
+      # running still.
+      die.(1, 3 * 3600 - 60)
+      assert :ok = Backfill.perform(%Oban.Job{})
+      assert ours.() == [["executing", 1, 20]]
+
+      # Past that it isn't: queued again, and where that was its last
+      # attempt, with one more.
+      die.(20, 3 * 3600 + 60)
+      assert capture_log(fn -> assert :ok = Backfill.perform(%Oban.Job{}) end) =~ "queued again"
+      assert ours.() == [["available", 20, 21]]
+
+      assert Repo.query!("SELECT state FROM oban_jobs WHERE NOT 'backfill' = ANY(tags)").rows ==
+               [["executing"]]
+
+      # Oban takes it, and what was copied is in its stream's figures.
+      stats = fn ->
+        Repo.query!("SELECT samples FROM stream_stats WHERE stream_id = $1", [
+          our_stream(c, -7200)
+        ]).rows
+      end
+
+      assert stats.() != [[3]]
+      assert %{success: 1, failure: 0} = Oban.drain_queue(queue: :kick)
+      assert stats.() == [[3]]
+    end
+
     test "readings copied past our own end of a stream: its statistics and the hours agree",
          %{c: c, sc: sc, ss: ss} do
       # We saw it last at -4000 and called it over; the shadow saw it an

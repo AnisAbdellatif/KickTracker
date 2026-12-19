@@ -1041,14 +1041,19 @@ already running.
   - **Rollups**: the job for what a channel and source copied is
     inserted **in that same transaction**, so it exists exactly when the
     rows do, whatever fails or dies afterwards (`Workers.Reprocess`,
-    `"rollups"`, tried up to 10 times). It names the channel (only its
-    hours are rebuilt), the span of what was copied (for a viewer
-    reading the outlier window either side, 151s, where a neighbour's
-    flag or weight can change; for a follower reading 30 minutes either
-    side; a chat minute itself: never a stream's start, at most the 7
-    days when one pass copies at both ends of them) and every stream a
-    copied reading or minute is of, whose statistics are rebuilt whole
-    (§12.6). Subscriber readings feed no rollup.
+    `"rollups"`). It names the channel (only its hours are rebuilt), the
+    span of what was copied (for a viewer reading the outlier window
+    either side, 151s, where a neighbour's flag or weight can change;
+    for a follower reading 30 minutes either side; a chat minute itself:
+    never a stream's start, at most the 7 days when one pass copies at
+    both ends of them) and every stream a copied reading or minute is
+    of, whose statistics are rebuilt whole (§12.6). Subscriber readings
+    feed no rollup. The job is tried up to 20 times, each wait about
+    twice the last, over some twelve days. One left "executing" by a
+    node that died would never run again (nothing else here rescues
+    Oban's orphans): each run of the backfill makes its own such jobs
+    available again once they are an hour past the two hours a
+    `Reprocess` job may take.
   - The raw chat series shows 0 for a minute without a row only when
     coverage heard all of that minute, to the microsecond, and it is
     over, wherever the query starts or ends (§13.4).
@@ -1060,9 +1065,11 @@ already running.
     stale until that stream is rebuilt. A minute copied with no stream
     stays so unless the collection's own attribution (§10.4) takes it.
     An archive export and import (§13.8) drops `coverage.collector`, so
-    imported periods come back as the primary's. A rollup job that fails
-    all its attempts is Oban's to show; `mix kick_tracker.rebuild` over
-    the range is the remedy.
+    imported periods come back as the primary's. A minute recorded as
+    heard and quiet, for which the shadow later shows a row of a stream
+    we lack, reads as quiet until that stream is ours. A rollup job that
+    fails all its attempts is Oban's to show; `mix kick_tracker.rebuild`
+    over the range is the remedy.
 - **Health**: the backfill records the shadow's leader heartbeat as the
   `collector_nodes` row `shadow`; an alert fires when it hasn't been seen
   collecting for 15 minutes (a shadow that can't be read shows this
