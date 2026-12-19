@@ -532,6 +532,10 @@ defmodule KickTracker.Series do
     # The last second before `to`, to the µs: a range ending 1µs into a
     # minute holds that minute.
     last = div(DateTime.to_unix(to, :microsecond) - 1, 1_000_000)
-    if last < first, do: [], else: Enum.to_list(first..last//60)
+    # An empty range (a key's clamped history) holds no minute: rounded
+    # down, it would count the one before.
+    if last < first or DateTime.compare(from, to) != :lt,
+      do: [],
+      else: Enum.to_list(first..last//60)
   end
 end
