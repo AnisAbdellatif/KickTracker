@@ -94,6 +94,12 @@ defmodule KickTracker.SeriesTest do
     assert Series.chat(c, at(30), at(31), :raw).messages == [nil]
   end
 
+  test "a range ending a microsecond into a minute holds that minute", %{c: c} do
+    covered!(c, "chat", at(40), at(41))
+
+    assert Series.chat(c, at(40), DateTime.add(at(40), 1, :microsecond), :raw).messages == [0]
+  end
+
   test "coverage is the share of the period collected, from when tracking began", %{c: c} do
     c = %{c | tracked_since: at(0)}
     assert_in_delta Series.coverage(c, "api", at(-600), at(60)), 50 / 60, 0.001

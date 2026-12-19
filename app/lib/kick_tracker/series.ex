@@ -492,7 +492,7 @@ defmodule KickTracker.Series do
   defp covered_mask(grid, to, periods, pad) do
     ok = Enum.filter(periods, & &1.ok)
     now = DateTime.utc_now()
-    ends = tl(grid) ++ [DateTime.to_unix(to)]
+    ends = Enum.drop(grid, 1) ++ [DateTime.to_unix(to)]
 
     Enum.zip_with(grid, ends, fn t, e ->
       from = DateTime.from_unix!(t)
@@ -529,7 +529,9 @@ defmodule KickTracker.Series do
 
   defp minute_grid(from, to) do
     first = div(DateTime.to_unix(from), 60) * 60
-    last = DateTime.to_unix(to) - 1
+    # The last second before `to`, to the µs: a range ending 1µs into a
+    # minute holds that minute.
+    last = div(DateTime.to_unix(to, :microsecond) - 1, 1_000_000)
     if last < first, do: [], else: Enum.to_list(first..last//60)
   end
 end
