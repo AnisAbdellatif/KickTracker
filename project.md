@@ -1416,9 +1416,9 @@ channel_events     (id, channel_id, occurred_at,
 - Both are recomputed by a job (last 3 hours every 5 minutes, last 2 days
   nightly), by a replay of stored webhooks (which queues the rollups of
   its range when done), by the shadow's backfill for what it copied (one
-  channel's hours, and the streams it names, §10.5), by a correction
-  (its streams, and every hour holding one of their readings, past
-  their end too) and by
+  channel's hours over exactly the span it copied, and the streams it
+  names, §10.5), by a correction (its streams, and every hour holding
+  one of their readings, past their end too) and by
   `mix kick_tracker.rebuild` for any range (by default from the earliest
   raw fact of any kind). Rebuilds of `hourly_stats` take turns on an
   advisory lock and upsert their rows, so overlapping ones never
@@ -1936,7 +1936,7 @@ our pages only (§13.5).
 |---|---|---|---|
 | `receiver` ×2 | `ingress/receiver` | Rarely, one at a time | Nothing, while the other answers |
 | `rabbitmq` | official | Rarely | Receivers spool to disk; nothing lost |
-| `collector-a`, `collector-b` | `app`, `ROLE=collector` | When tracking changes, the standby is updated and takes over; the other keeps the previous build | One down: the other collects (within a second after a clean stop or a crash, ~7s if the leader freezes). Both down: events wait in the queue; polls and chat come from the shadow's backfill (§10.5) |
+| `collector-a`, `collector-b` | `app`, `ROLE=collector` | When tracking changes, the standby is updated and takes over; the other keeps the previous build | One down: the other collects (within a second after a clean stop or a crash, ~7s if the leader freezes). Both down: events wait in the queue; polls come from the shadow's backfill (§10.5); chat isn't filled, a gap |
 | shadow (second VPS) | `app`, `COLLECTOR_MODE=shadow`, own database | With the collectors | Nothing, while the primary side collects; the main VPS down, it is what still collects |
 | `web-a`, `web-b` | `app`, `ROLE=web` | Often, one at a time | One down: Caddy sends everyone to the other. Both down: site down; collection unaffected |
 | `db` | TimescaleDB | Rarely | Collection continues into the leader's journal and is written when it is back; the consumer stops acking, events wait in the queue; the site is down |
@@ -1965,7 +1965,7 @@ by Tailscale. It runs the same receiver image as a **backup receiver**,
 with its own spool, publishing to the main RabbitMQ over Tailscale (the
 main VPS publishes AMQP on its private address only), and the **shadow
 collector** (§10.5), so polls and chat are collected through an outage
-too and backfilled after it. Webhooks reach the backup through a
+too, and its polls backfilled after it (its chat isn't: a gap stays one). Webhooks reach the backup through a
 **Cloudflare Worker** on the webhook hostname (`ingress/worker`): each
 delivery goes to the main VPS first and, if it can't take it (no
 connection, a timeout, a 5xx), the same request goes to the backup through
