@@ -6,7 +6,8 @@ defmodule KickTracker.Collector.BackfillReplayTest do
   rows appearing between passes: what is copied, what is recorded, what
   waits, and that a pass over unchanged input changes nothing. Every pass
   here is also checked to leave `streams` and `stream_changes` as they
-  were, to the tuple: those are our collection's alone.
+  were, to the tuple: those are our collection's alone. So are the chat
+  tables, the users and chat's coverage: a pass fills no chat.
   """
 
   use KickTracker.DataCase, async: false
@@ -16,7 +17,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
   import ExUnit.CaptureLog
   import KickTracker.Fixtures
   alias KickTracker.Collector.{Journal, Ops, Remote, Writer}
-  alias KickTracker.{Events, OtherSide, Privacy, Reports, Rollups, Series, Stats, TestKick}
+  alias KickTracker.{Events, OtherSide, Reports, Rollups, Series, Stats, TestKick}
   alias KickTracker.Events.Envelope
   alias KickTracker.Stats.Coverage
   alias KickTracker.Tracking.ChannelServer
@@ -67,12 +68,21 @@ defmodule KickTracker.Collector.BackfillReplayTest do
     summary
   end
 
-  # What only our collection may write, to the tuple: an update, even to
-  # the same values, moves `ctid`.
+  # What only our collection may write: the streams, to the tuple (an
+  # update, even to the same values, moves `ctid`), and, as a pass fills
+  # no chat, the chat tables, the users and chat's coverage, row for row
+  # (a compressed hypertable shows no `ctid`).
   defp ours_alone do
-    for table <- ~w(streams stream_changes),
-        do:
-          Repo.query!("SELECT ctid::text, xmin::text, cmin::text, t.* FROM #{table} t ORDER BY 1").rows
+    for sql <-
+          for(
+            t <- ~w(streams stream_changes),
+            do: "ctid::text, xmin::text, cmin::text, t.* FROM #{t} t"
+          ) ++
+            for(
+              t <- ~w(chat_minutes chat_minute_users chat_stream_users kick_users),
+              do: "* FROM #{t}"
+            ) ++ ["* FROM coverage WHERE source = 'chat'"],
+        do: Repo.query!("SELECT #{sql} ORDER BY 1, 2, 3").rows
   end
 
   # Our outcomes, through the real Coverage.mark/5.
@@ -180,7 +190,11 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
   # --- scenarios -----------------------------------------------------------------
 
-  test "the incident: what a pass leaves unsettled, the next pass copies", %{c: c, sc: sc, ss: ss} do
+  test "the incident: what a pass leaves unsettled, the next pass copies; chat stays a hole", %{
+    c: c,
+    sc: sc,
+    ss: ss
+  } do
     # We polled until 23:05:00 and resumed at 23:09:00.46; the shadow polled
     # all along, at :32 of each minute, and heard a message at 23:08.
     for source <- ["api", "chat"] do
@@ -196,7 +210,6 @@ defmodule KickTracker.Collector.BackfillReplayTest do
     assert 392.0 in times("viewer_samples", c)
     refute 452.0 in times("viewer_samples", c)
     assert imported(c, "api") == [{392.0, 392.0}]
-    assert imported(c, "chat") == []
 
     # Five minutes later, both sides went on.
     for source <- ["api", "chat"] do
@@ -204,9 +217,8 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       shadow_extend!(sc, source, 900.5)
     end
 
-    assert %{filled: filled} = pass(900.75)
-    # Two readings; one minute copied, and three recorded.
-    assert filled == 2 + 1 + 1
+    # The readings of 23:07:32 and 23:08:32.
+    assert %{filled: 2} = pass(900.75)
 
     assert Enum.filter(times("viewer_samples", c), &(&1 > 300 and &1 < 540.46)) == [
              392.0,
@@ -216,12 +228,16 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
     # Live all along: each reading vouches for itself, never the whole hole.
     assert imported(c, "api") == [{392.0, 392.0}, {452.0, 452.0}, {512.0, 512.0}]
-
-    # The minute 23:08 copied; 23:06 and 23:07 recorded as heard and quiet.
-    assert chat(c) == %{480.0 => 3}
-    assert imported(c, "chat") == [{360.0, 480.0}]
     # Our own periods are untouched.
     assert native(c, "api") == [{-600.0, 300.0, true}, {540.46, 900.46, true}]
+
+    # Chat isn't filled: the message the shadow heard at 23:08 stays its
+    # own, and our minutes from 23:06 stay a hole.
+    assert chat(c) == %{}
+    assert imported(c, "chat") == []
+    assert native(c, "chat") == [{-600.0, 300.0, true}, {540.46, 900.46, true}]
+    assert Repo.query!("SELECT count(*) FROM chat_minute_users").rows == [[0]]
+    assert Repo.query!("SELECT count(*) FROM kick_users").rows == [[0]]
 
     # A second pass over the same input: nothing copied, recorded or queued.
     before = everything()
@@ -339,109 +355,60 @@ defmodule KickTracker.Collector.BackfillReplayTest do
     assert %{filled: 0} = pass(3300)
   end
 
-  describe "chat" do
-    setup %{c: c} do
-      # We heard chat until 0 (vouching to 60); an open hole after.
-      mark!(c, "chat", Enum.to_list(-600..0//60))
-      :ok
-    end
+  test "our next mark after an import never stretches the imported period", %{
+    c: c,
+    sc: sc,
+    ss: ss
+  } do
+    mark!(c, "api", Enum.to_list(-600..0//60))
+    shadow_cover!(sc, "api", -600, 1000)
+    shadow_sample!(sc, ss, 90)
+    pass(600)
+    assert imported(c, "api") == [{90.0, 90.0}]
+    # Within a cadence's gap of the imported period, and not of ours.
+    mark!(c, "api", [200, 260])
+    assert imported(c, "api") == [{90.0, 90.0}]
+    assert native(c, "api") == [{-600.0, 0.0, true}, {200.0, 260.0, true}]
+  end
 
-    test "a minute cut by the settled cutoff waits for a later pass", %{c: c, sc: sc, ss: ss} do
-      shadow_cover!(sc, "chat", -600, 1000)
-      shadow_chat!(sc, ss, 240, 4)
-      # Settled to 270: minutes 60, 120, 180 only.
-      assert %{filled: 1} = pass(510)
-      assert imported(c, "chat") == [{60.0, 180.0}]
-      assert chat(c) == %{}
+  test "our journal's backlog holds back recent readings", %{c: c, sc: sc, ss: ss} do
+    mark!(c, "api", Enum.to_list(-600..0//60))
+    shadow_cover!(sc, "api", -600, 1000)
+    for s <- [90, 150, 210, 270], do: shadow_sample!(sc, ss, s)
+    backlog = fn -> {:ok, %{depth: 12, oldest_at: at(400), buried: 0}} end
+    assert %{filled: 3, journal: %{depth: 12}} = pass(1000, journal: backlog)
+    # Settled to 400 - 120 = 280: the reading at 270 speaks for the minute to 330.
+    assert times("viewer_samples", c) == [90.0, 150.0, 210.0]
+  end
 
-      assert %{filled: 2} = pass(600)
-      assert chat(c) == %{240.0 => 4}
-      assert imported(c, "chat") == [{60.0, 180.0}, {240.0, 300.0}]
-    end
+  test "our journal unavailable: an open hole waits, one a period of ours has closed is filled",
+       %{c: c, sc: sc, ss: ss} do
+    # Whatever the other collectors' heartbeats say.
+    heartbeat!("collector-a", 1, %{"depth" => 0, "oldest_at" => nil})
+    mark!(c, "api", Enum.to_list(-600..0//60))
+    shadow_cover!(sc, "api", -600, 3000)
+    shadow_sample!(sc, ss, 90)
+    unavailable = fn -> :unavailable end
 
-    test "a minute the shadow vouches for only in part waits until it vouches for all of it",
-         %{c: c, sc: sc} do
-      # The shadow vouches to 210: minute 180 only in part.
-      shadow_cover!(sc, "chat", -600, 150)
-      assert %{filled: 1} = pass(1000)
-      assert imported(c, "chat") == [{60.0, 120.0}]
+    # It may be a backlog, not a hole.
+    assert %{filled: 0, journal: :unavailable, blocked: ["self"]} =
+             pass(3000, journal: unavailable)
 
-      shadow_extend!(sc, "chat", 600)
-      pass(1000)
-      assert imported(c, "chat") == [{60.0, 120.0}, {180.0, 600.0}]
-    end
+    assert times("viewer_samples", c) == []
 
-    test "our next mark after an import never stretches the imported period", %{c: c, sc: sc} do
-      shadow_cover!(sc, "chat", -600, 1000)
-      pass(600)
-      assert imported(c, "chat") == [{60.0, 300.0}]
-      mark!(c, "chat", [330, 390])
-      assert imported(c, "chat") == [{60.0, 300.0}]
-      assert {330.0, 390.0, true} in native(c, "chat")
-    end
-
-    test "a minute we have, even in part, stays ours", %{c: c, sc: sc, ss: ss} do
-      shadow_cover!(sc, "chat", -600, 1000)
-      shadow_chat!(sc, ss, 60, 5)
-
-      Repo.insert_all("chat_minute_users", [
-        %{channel_id: c.id, minute: at(60), user_id: 1, messages: 1}
-      ])
-
-      Repo.insert_all("chat_minutes", [
-        %{channel_id: c.id, minute: at(60), messages: 1, chatters: 1}
-      ])
-
-      pass(1000)
-      assert chat(c)[60.0] == 1
-      assert [[1, 1]] = Repo.query!("SELECT user_id, messages FROM chat_minute_users").rows
-      assert hd(imported(c, "chat")) == {120.0, 120.0 + 9 * 60}
-    end
-
-    test "silence recorded, then the shadow's late message is copied", %{c: c, sc: sc, ss: ss} do
-      shadow_cover!(sc, "chat", -600, 300)
-      assert %{filled: 1} = pass(1000)
-      assert imported(c, "chat") == [{60.0, 300.0}]
-
-      shadow_chat!(sc, ss, 120, 2)
-      assert %{filled: 1} = pass(1300)
-      assert chat(c) == %{120.0 => 2}
-      assert imported(c, "chat") == [{60.0, 300.0}]
-      assert %{filled: 0} = pass(1600)
-      assert chat(c) == %{120.0 => 2}
-    end
-
-    test "our journal's backlog holds back recent minutes", %{c: c, sc: sc} do
-      shadow_cover!(sc, "chat", -600, 1000)
-      backlog = fn -> {:ok, %{depth: 12, oldest_at: at(400), buried: 0}} end
-      assert %{filled: 1, journal: %{depth: 12}} = pass(1000, journal: backlog)
-      # Settled to 400 - 240 = 160.
-      assert imported(c, "chat") == [{60.0, 60.0}]
-    end
-
-    test "our journal unavailable: chat waits, even for a closed hole", %{c: c, sc: sc} do
-      shadow_cover!(sc, "chat", -600, 3000)
-      unavailable = fn -> :unavailable end
-      assert %{filled: 0, journal: :unavailable} = pass(3000, journal: unavailable)
-
-      # The period closing it may be another collector's: ours may still
-      # hold a minute of the hole, which would count twice.
-      mark!(c, "chat", [2000, 2060])
-      assert %{filled: 0} = pass(3000, journal: unavailable)
-      assert imported(c, "chat") == []
-      # Once it answers, both holes are.
-      assert %{filled: 2} = pass(3000)
-    end
+    # A period of ours closes it: what our journal held of the time before
+    # was written with it.
+    mark!(c, "api", [2000, 2060])
+    assert %{filled: 1, blocked: ["self"]} = pass(3000, journal: unavailable)
+    assert times("viewer_samples", c) == [90.0]
   end
 
   test "a piece that fails leaves nothing behind, and the others go on", %{c: c, sc: sc, ss: ss} do
-    for source <- ["api", "chat"] do
-      covered!(c, source, at(-600), at(0))
-      shadow_cover!(sc, source, -600, 600)
-    end
-
+    for source <- ["api", "followers"], do: covered!(c, source, at(-600), at(0))
+    shadow_cover!(sc, "api", -600, 600)
+    shadow_cover!(sc, "followers", -600, 1000)
     shadow_sample!(sc, ss, 90)
-    shadow_chat!(sc, ss, 120, 3)
+    shadow_reading!(sc, "followers", 1000)
 
     Repo.query!("""
     CREATE FUNCTION fail_shadow_coverage() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -454,14 +421,14 @@ defmodule KickTracker.Collector.BackfillReplayTest do
     EXECUTE FUNCTION fail_shadow_coverage()
     """)
 
-    log = capture_log(fn -> pass(1000) end)
+    log = capture_log(fn -> assert %{failed: 1, filled: 1} = pass(3000) end)
     assert log =~ "api of channel #{c.id} not filled" and log =~ "injected"
     # The API's piece rolled back whole...
     assert times("viewer_samples", c) == []
     assert imported(c, "api") == []
-    # ...and chat was filled, with its rollups.
-    assert chat(c) == %{120.0 => 3}
-    assert imported(c, "chat") == [{60.0, 600.0}]
+    # ...and the followers were filled, with their rollups.
+    assert times("follower_samples", c) == [1000.0]
+    assert imported(c, "followers") == [{1000.0, 1000.0}]
     assert [[%{"from" => _}]] = jobs()
   end
 
@@ -492,25 +459,25 @@ defmodule KickTracker.Collector.BackfillReplayTest do
     assert times("viewer_samples", c) == [] and jobs() == []
   end
 
-  describe "a chat minute is copied whole or not at all" do
+  describe "every read of a pass is of one snapshot of the shadow" do
     test "the shadow's session cut between two reads: the pass fails, and commits nothing from two snapshots",
          %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, ss, 120, 3)
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
+      shadow_sample!(sc, ss, 120)
 
-      # Once the minutes are read the session is closed under the pass (by
-      # the server here, as idle), and the minute changes on the shadow.
+      # Once the readings are read the session is closed under the pass (by
+      # the server here, as idle), and the reading changes on the shadow.
       # Then long enough for a connection that reconnects by itself to be
-      # back: its reads would be of a later state, and must not be taken.
+      # back: its read of the streams would be of a later state, and must
+      # not be taken.
       cut = fn shadow ->
         fn sql, params ->
           rows = shadow.(sql, params)
 
-          if sql =~ "FROM chat_minutes m" do
+          if sql =~ "FROM viewer_samples v" do
             shadow.("SET LOCAL idle_in_transaction_session_timeout = '100ms'", [])
-            OtherSide.query!("UPDATE chat_minute_users SET messages = 5")
-            OtherSide.query!("UPDATE chat_minutes SET messages = 5")
+            OtherSide.query!("UPDATE viewer_samples SET viewers = 700")
             Process.sleep(2_500)
           end
 
@@ -524,11 +491,10 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                  &Backfill.run(cut.(&1), now: at(1200), journal: fn -> @empty end)
                )
 
-      assert chat(c) == %{} and imported(c, "chat") == [] and jobs() == []
-      # The next pass reads the minute as it is now, in one snapshot.
-      assert %{filled: 2, failed: 0} = pass(1500)
-      assert chat(c) == %{120.0 => 5}
-      assert [%{messages: 5}] = rows("chat_minute_users", ["minute"])
+      assert times("viewer_samples", c) == [] and imported(c, "api") == [] and jobs() == []
+      # The next pass reads the reading as it is now, in one snapshot.
+      assert %{filled: 1, failed: 0} = pass(1500)
+      assert Repo.query!("SELECT viewers FROM viewer_samples").rows == [[700]]
     end
 
     test "a pass handed a connection that isn't in a snapshot doesn't run", %{
@@ -536,9 +502,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       sc: sc,
       ss: ss
     } do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, ss, 120, 3)
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
+      shadow_sample!(sc, ss, 120)
 
       assert {:error, %RuntimeError{message: "the shadow isn't being read in one snapshot" <> _}} =
                Remote.with_conn(
@@ -546,101 +512,24 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                  &Backfill.run(&1, now: at(1200), journal: fn -> @empty end)
                )
 
-      assert chat(c) == %{} and imported(c, "chat") == []
-    end
-
-    test "a minute whose chatters' rows don't add up to its totals on the shadow waits until they do",
-         %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-
-      minute = fn s, messages, chatters, users ->
-        OtherSide.query!(
-          "INSERT INTO chat_minutes (channel_id, minute, stream_id, messages, chatters) VALUES ($1, $2, $3, $4, $5)",
-          [sc, at(s), ss, messages, chatters]
-        )
-
-        for {user, n} <- users,
-            do:
-              OtherSide.query!(
-                "INSERT INTO chat_minute_users (channel_id, minute, user_id, messages) VALUES ($1, $2, $3, $4)",
-                [sc, at(s), user, n]
-              )
-      end
-
-      # Every chatter there, and more messages than the minute's, or fewer.
-      minute.(120, 3, 1, [{@user, 5}])
-      minute.(180, 3, 1, [{@user, 2}])
-      # More chatters than the minute's.
-      minute.(240, 3, 1, [{@user, 2}, {@user + 1, 1}])
-      # A chatter removed there, whose message the others' leave no room for.
-      minute.(300, 3, 2, [{@user, 3}])
-      # A chatter removed there, still counted in the totals: whole.
-      minute.(360, 7, 3, [{@user, 2}])
-
-      # The whole minute, its period, and the silent minute before the four.
-      log = capture_log(fn -> assert %{failed: 0, filled: 3} = pass(1200) end)
-      assert log =~ "4 chat minute(s) of channel #{c.id} not copied"
-      assert chat(c) == %{360.0 => 7}
-      assert [%{messages: 2}] = rows("chat_minute_users", ["minute"])
-      # The four are holes still: only the minute copied and the silent ones are vouched for.
-      assert imported(c, "chat") == [{60.0, 60.0}, {360.0, 540.0}]
-      assert length(jobs()) == 1
-
-      # Nothing changes while they stay so; one that adds up again is copied.
-      before = everything()
-      assert %{failed: 0, filled: 0} = pass(1500)
-      assert everything() == before
-      OtherSide.query!("UPDATE chat_minute_users SET messages = 3 WHERE minute = $1", [at(120)])
-      assert %{failed: 0, filled: 2} = pass(1800)
-      assert chat(c) == %{120.0 => 3, 360.0 => 7}
-      assert imported(c, "chat") == [{60.0, 60.0}, {120.0, 120.0}, {360.0, 540.0}]
-    end
-
-    test "a minute that was ours when the shadow was read, and isn't any more: not copied without its chatters",
-         %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, ss, 120, 3)
-      shadow_chat!(sc, ss, 180, 3)
-      ours = %{minute: at(120), stream_id: nil, users: %{7 => %{messages: 1}}}
-      Stats.write_chat(c.id, [ours])
-
-      # Ours goes (a channel's data removed, say) after the shadow's
-      # chatters were asked for: those of 180 only.
-      {summary, _} =
-        counted_pass(1200, fn sql ->
-          if sql =~ "FROM chat_minute_users u" do
-            for table <- ~w(chat_minute_users chat_minutes),
-                do: Repo.query!("DELETE FROM #{table} WHERE channel_id = $1", [c.id])
-          end
-        end)
-
-      assert %{failed: 0} = summary
-      assert chat(c) == %{180.0 => 3}
-      # The next pass asks for them.
-      assert %{failed: 0} = pass(1500)
-      assert chat(c) == %{120.0 => 3, 180.0 => 3}
-      assert [%{messages: 3}, %{messages: 3}] = rows("chat_minute_users", ["minute"])
+      assert times("viewer_samples", c) == [] and imported(c, "api") == []
     end
   end
 
   describe "what a pass reads and writes" do
-    # A pass with every query to the shadow counted: {summary, [{sql, rows}]}.
-    defp counted_pass(now_s, during \\ nil, opts \\ []) do
+    # A pass with every query to the shadow kept: {summary, [sql]}.
+    defp counted_pass(now_s) do
       {:ok, log} = Agent.start_link(fn -> [] end)
       before = ours_alone()
 
       {:ok, summary} =
         Remote.snapshot(OtherSide.url(), fn shadow ->
           query = fn sql, params ->
-            rows = shadow.(sql, params)
-            Agent.update(log, &[{sql, rows} | &1])
-            if during, do: during.(sql)
-            rows
+            Agent.update(log, &[sql | &1])
+            shadow.(sql, params)
           end
 
-          Backfill.run(query, [now: at(now_s), journal: fn -> @empty end] ++ opts)
+          Backfill.run(query, now: at(now_s), journal: fn -> @empty end)
         end)
 
       assert ours_alone() == before
@@ -717,64 +606,20 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert %{filled: 0} = pass(1800)
     end
 
-    test "rows already here without their coverage are recorded, not copied again, and queue nothing",
+    test "a reading already here without its coverage is recorded, not copied again, and queues nothing",
          %{c: c, sc: sc, ss: ss} do
-      for source <- ["api", "chat"] do
-        mark!(c, source, [0, 360])
-        shadow_cover!(sc, source, 0, 360)
-      end
-
+      mark!(c, "api", [0, 360])
+      shadow_cover!(sc, "api", 0, 360)
       shadow_sample!(sc, ss, 120)
-      shadow_chat!(sc, ss, 120, 3)
       Ops.apply!({:viewer_sample, c.id, at(-7200), at(120), 500, nil})
 
-      Ops.apply!(
-        {:chat, c.id,
-         [
-           %{
-             minute: at(120),
-             started_at: at(-7200),
-             users: %{@user => %{messages: 3, first_at: at(120), last_at: at(179)}}
-           }
-         ]}
-      )
-
-      assert %{filled: 2} = pass(1500)
+      assert %{filled: 1} = pass(1500)
       assert imported(c, "api") == [{120.0, 120.0}]
-      assert imported(c, "chat") == [{60.0, 300.0}]
-      assert chat(c) == %{120.0 => 3}
-      assert Series.chat(c, at(120), at(180), :raw).messages == [3]
-      # A pass's rows, coverage and job are one transaction: these are
-      # another writer's, and their rollups with them.
+      assert times("viewer_samples", c) == [120.0]
+      # A pass's rows, coverage and job are one transaction: this row is
+      # another writer's, and its rollups with it.
       assert jobs() == []
       assert %{filled: 0} = pass(1800)
-    end
-
-    test "thousands of chatters in a pass", %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 420, 840])
-      shadow_cover!(sc, "chat", 0, 900)
-
-      OtherSide.query!(
-        "INSERT INTO kick_users (id, username, seen_at) SELECT i, 'someone' || i, $1 FROM generate_series(1, 22000) i",
-        [at(120)]
-      )
-
-      for {s, offset} <- [{60, 0}, {480, 11_000}] do
-        OtherSide.query!(
-          "INSERT INTO chat_minutes (channel_id, minute, stream_id, messages, chatters) SELECT $1, $2::timestamptz + i * interval '1 minute', $3, 2200, 2200 FROM generate_series(0, 4) i",
-          [sc, at(s), ss]
-        )
-
-        OtherSide.query!(
-          "INSERT INTO chat_minute_users (channel_id, minute, user_id, messages) SELECT $1, $2::timestamptz + (i / 2200) * interval '1 minute', i + 1 + $3::integer, 1 FROM generate_series(0, 10999) i",
-          [sc, at(s), offset]
-        )
-      end
-
-      assert %{filled: n} = pass(1800)
-      assert n > 0
-      assert Repo.query!("SELECT count(*) FROM kick_users").rows == [[22_000]]
-      assert Repo.query!("SELECT sum(messages) FROM chat_minutes").rows == [[22_000]]
     end
 
     test "another collector's journal (a former leader's) holds the horizon", %{
@@ -782,10 +627,10 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       sc: sc,
       ss: ss
     } do
-      mark!(c, "chat", [0])
-      mark!(c, "chat", Enum.to_list(360..660//60))
-      shadow_cover!(sc, "chat", 0, 660)
-      shadow_chat!(sc, ss, 120, 3)
+      mark!(c, "api", [0, 60])
+      mark!(c, "api", Enum.to_list(360..660//60))
+      shadow_cover!(sc, "api", 0, 660)
+      for s <- [130, 240], do: shadow_sample!(sc, ss, s)
 
       heartbeat = fn depth, oldest ->
         Repo.query!(
@@ -798,46 +643,20 @@ defmodule KickTracker.Collector.BackfillReplayTest do
         )
       end
 
-      # It still holds minute 120, made at 130: nothing at or after it is final.
-      heartbeat.(1, at(130))
+      # It still holds its poll at 125, made at 126: nothing at or after it is final.
+      heartbeat.(1, at(126))
       assert %{filled: 0} = pass(900)
-      assert chat(c) == %{}
+      assert times("viewer_samples", c) == []
 
-      # It replays it, and its journal is empty.
-      Ops.apply!(
-        {:chat, c.id,
-         [
-           %{
-             minute: at(120),
-             started_at: at(-7200),
-             users: %{@user => %{messages: 3, first_at: at(121), last_at: at(140)}}
-           }
-         ]}
-      )
-
+      # It replays it, and its journal is empty: that minute was never a hole.
+      Ops.apply!({:viewer_sample, c.id, at(-7200), at(125), 100, nil})
+      mark!(c, "api", [125])
       heartbeat.(0, nil)
-      assert %{filled: n} = pass(1200)
-      assert n > 0
-      assert chat(c) == %{120.0 => 3}
-      assert Repo.query!("SELECT messages FROM chat_minute_users").rows == [[3]]
-    end
-
-    test "a user removed while the shadow is read stays removed", %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 720)
-      shadow_chat!(sc, ss, 120, 3)
-
-      {%{filled: _}, _} =
-        counted_pass(1500, fn sql ->
-          if sql =~ "FROM chat_minute_users", do: Privacy.delete(@user)
-        end)
-
-      assert Repo.query!("SELECT kick_user_id FROM removals").rows == [[@user]]
-      assert %{filled: 0} = pass(1800)
-      # The minute's totals, as a deletion leaves our own; nothing of the user.
-      assert chat(c) == %{120.0 => 3}
-      assert %{username: nil, chat_minutes: 0, chat_streams: 0} = Privacy.find(@user)
-      assert Series.chat(c, at(120), at(180), :raw).messages == [3]
+      assert %{filled: 1} = pass(1200)
+      # The shadow's reading at 130 is of the minute the replayed poll
+      # vouches for; the one at 240 fills what is left of the hole.
+      assert times("viewer_samples", c) == [125.0, 240.0]
+      assert imported(c, "api") == [{240.0, 240.0}]
     end
 
     test "each piece that copied queues one job: its channel, its span, its streams", %{
@@ -845,7 +664,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       sc: sc,
       ss: ss
     } do
-      for source <- ["api", "chat", "followers", "subscribers"] do
+      for source <- ["api", "followers", "subscribers"] do
         covered!(c, source, at(-1800), at(-1200))
         covered!(c, source, at(1020), at(1200))
         shadow_cover!(sc, source, -1800, 1200)
@@ -854,9 +673,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       shadow_sample!(sc, ss, 120)
       shadow_reading!(sc, "followers", 120)
       shadow_reading!(sc, "subscribers", 120)
-      shadow_chat!(sc, ss, 120, 3)
-      assert %{filled: n} = pass(1800)
-      assert n > 0
+      assert %{filled: 3} = pass(1800)
       id = our_stream(c, -7200)
 
       job =
@@ -872,13 +689,10 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
       assert Enum.sort(for [args] <- jobs(), do: args) ==
                Enum.sort([
-                 # A reading: to the end of its own weight (no neighbour of ours).
-                 # The reading, and the outlier window either side of it.
+                 # A viewer reading, and the outlier window either side of it.
                  job.(iso.(120 - 151), iso.(120 + 151), [id]),
                  # Followers read thirty minutes either side; subscribers feed no rollup.
-                 job.(iso.(-1680), iso.(1920), []),
-                 # A chat minute: itself.
-                 job.(iso.(120), iso.(180), [id])
+                 job.(iso.(-1680), iso.(1920), [])
                ])
     end
 
@@ -896,74 +710,11 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert first == 150
 
       {%{filled: 0}, queries} = counted_pass(1800)
-      # That it is in a snapshot, the channels, the coverage, the API's
+      # That it is in a snapshot, the coverage, the channels, the API's
       # samples and streams for all 150 holes, the shadow's heartbeat.
       assert length(queries) == 6
-      refute Enum.any?(queries, fn {sql, _} -> sql =~ "stream_changes" end)
-    end
-
-    test "chat minutes already copied aren't read again", %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [-18_060, 0])
-      shadow_cover!(sc, "chat", -18_000, 0)
-
-      OtherSide.query!(
-        "INSERT INTO chat_minutes (channel_id, minute, stream_id, messages, chatters) SELECT $1, $2::timestamptz + i * interval '1 minute', $3, 2, 2 FROM generate_series(-300, -1) i",
-        [sc, at(0), ss]
-      )
-
-      OtherSide.query!(
-        "INSERT INTO chat_minute_users (channel_id, minute, user_id, messages) SELECT $1, $2::timestamptz + i * interval '1 minute', u, 1 FROM generate_series(-300, -1) i CROSS JOIN generate_series(1, 2) u",
-        [sc, at(0)]
-      )
-
-      {%{filled: first}, _} = counted_pass(1800)
-      assert first > 300
-      {%{filled: 0}, queries} = counted_pass(1800)
-      refute Enum.any?(queries, fn {sql, _} -> sql =~ "FROM chat_minute_users" end)
-    end
-
-    test "a chat hole of more chatters' rows than a piece takes is copied oldest first, pass after pass",
-         %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      for s <- [120, 180, 240, 300], do: shadow_chat!(sc, ss, s, 3)
-
-      assert %{failed: 0, filled: 4} = pass(1200, chat_rows: 2)
-      assert chat(c) == %{120.0 => 3, 180.0 => 3}
-      # Nothing vouches for the minutes left for later.
-      assert imported(c, "chat") == [{60.0, 180.0}, {360.0, 540.0}]
-
-      assert %{failed: 0, filled: 3} = pass(1500, chat_rows: 2)
-      assert chat(c) == %{120.0 => 3, 180.0 => 3, 240.0 => 3, 300.0 => 3}
-      assert imported(c, "chat") == [{60.0, 180.0}, {240.0, 300.0}, {360.0, 540.0}]
-      assert length(jobs()) == 2
-
-      before = everything()
-      assert %{failed: 0, filled: 0} = pass(1800, chat_rows: 2)
-      assert everything() == before
-    end
-
-    test "a minute waiting for its stream isn't asked for its chatters, and doesn't hold back the others",
-         %{c: c, sc: sc, ss: ss} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, shadow_stream!(sc, 70, 250), 120, 3)
-      shadow_chat!(sc, ss, 300, 3)
-
-      # A piece of one row: not the older minute's, which can't be copied.
-      {summary, queries} = counted_pass(1200, nil, chat_rows: 1)
-      assert %{failed: 0, skipped: 1} = summary
-      assert chat(c) == %{300.0 => 3}
-
-      assert [[minute | _]] =
-               for(
-                 {sql, rows} <- queries,
-                 sql =~ "FROM chat_minute_users u",
-                 row <- rows,
-                 do: row
-               )
-
-      assert secs(minute) == 300.0
+      # Nothing of a stream's changes, of chat or of a user is asked for.
+      refute Enum.any?(queries, &(&1 =~ ~r/stream_changes|chat|kick_users/))
     end
   end
 
@@ -1007,23 +758,6 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert %{filled: 0} = pass(900)
       assert times("viewer_samples", c) == [120.0, 179.0]
       assert Series.covered_fraction(c.id, "api", at(180), at(239)) == 1.0
-    end
-
-    test "a quiet minute takes the shadow's late count, its removed chatters left out", %{
-      c: c,
-      sc: sc,
-      ss: ss
-    } do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      pass(900)
-      assert Series.chat(c, at(120), at(180), :raw).messages == [0]
-      Privacy.delete(@user)
-      shadow_chat!(sc, ss, 120, 3)
-      pass(1200)
-      assert %{filled: 0} = pass(1500)
-      assert Privacy.find(@user).chat_minutes == 0
-      assert Series.chat(c, at(120), at(180), :raw).messages == [3]
     end
 
     test "another stream's only reading isn't the same poll as ours", %{c: c, sc: sc, ss: ss} do
@@ -1114,24 +848,6 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                [[1000]]
     end
 
-    test "our own journal unknown: chat waits, whatever the other heartbeats say", %{
-      c: c,
-      sc: sc,
-      ss: ss
-    } do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 660)
-      shadow_chat!(sc, ss, 120, 3)
-
-      Repo.query!(
-        "INSERT INTO collector_nodes (id, state, epoch, started_at, heartbeat_at, status) VALUES ('collector-a', 'standby', 1, now(), now(), $1)",
-        [%{"journal" => %{"depth" => 0, "oldest_at" => nil, "buried" => 0}}]
-      )
-
-      pass(1200, journal: fn -> :unavailable end)
-      assert chat(c) == %{}
-    end
-
     # Another collector's heartbeat row: `age` seconds old, `depth` writes
     # waiting since `oldest`, or its journal unknown.
     defp heartbeat!(id, age, journal) do
@@ -1145,41 +861,34 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       )
     end
 
-    # A former leader's journal, holding a chat minute made at `made_s`:
-    # the minute two hours ago (heartbeats are against the real clock).
+    # A former leader's journal, holding its poll of two hours ago
+    # (heartbeats are against the real clock), made a second after it.
     for {name, beat} <- [
           {"pending at its last heartbeat", :pending},
           {"made since its last heartbeat, three hours ago", :since},
           {"unknown at its last heartbeat", :unknown}
         ] do
       @tag :tmp_dir
-      test "another collector's write #{name} holds chat back, then its replay counts once", %{
-        c: c,
-        sc: sc,
-        ss: ss,
-        tmp_dir: dir
-      } do
+      test "another collector's write #{name} holds the readings back, then its replay is its own",
+           %{c: c, sc: sc, ss: ss, tmp_dir: dir} do
         now = div(DateTime.diff(DateTime.utc_now(), @base), 60) * 60
         m = now - 7200
         path = Path.join(dir, "before_handoff.sqlite")
         j = start_supervised!({Journal, name: :before_handoff, path: path})
 
-        minute = %{
-          minute: at(m),
-          started_at: at(-7200),
-          users: %{@user => %{messages: 3, first_at: at(m + 1), last_at: at(m + 21)}}
-        }
-
         :ok =
           Journal.append_to(
             j,
-            [{:chat, c.id, [minute]}, {:coverage, [c.id], "chat", true, at(m), 150}],
+            [
+              {:viewer_sample, c.id, at(-7200), at(m), 100, nil},
+              {:coverage, [c.id], "api", true, at(m), 150}
+            ],
             1
           )
 
         stop_supervised!(Journal)
-        # Made when the minute ended, not now.
-        made_at = at(m + 70)
+        # Made when it polled, not now.
+        made_at = at(m + 1)
         {:ok, db} = Exqlite.Sqlite3.open(path)
 
         :ok =
@@ -1193,7 +902,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
         case unquote(beat) do
           :pending ->
-            heartbeat!("collector-a", 1, %{"depth" => 1, "oldest_at" => made_at})
+            heartbeat!("collector-a", 1, %{"depth" => 2, "oldest_at" => made_at})
 
           :since ->
             heartbeat!("collector-a", 3 * 3600, %{"depth" => 0, "oldest_at" => nil})
@@ -1206,13 +915,16 @@ defmodule KickTracker.Collector.BackfillReplayTest do
             })
         end
 
-        mark!(c, "chat", [m - 120, m + 480])
-        shadow_cover!(sc, "chat", m - 120, m + 540)
-        shadow_chat!(sc, ss, m, 3)
+        # We polled until a minute before it and again eight minutes after;
+        # the shadow polled five seconds after it, and a minute later.
+        mark!(c, "api", [m - 120, m - 60, m + 480])
+        shadow_cover!(sc, "api", m - 120, m + 540)
+        for s <- [m + 5, m + 65], do: shadow_sample!(sc, ss, s)
         pass(now)
-        assert chat(c) == %{}
+        assert times("viewer_samples", c) == []
 
-        # It comes back and replays its journal: the minute is its own.
+        # It comes back and replays its journal: the poll is its own, and
+        # the minute it vouches for was never a hole.
         Repo.query!(
           "INSERT INTO collector_terms (name, epoch, holder, started_at) VALUES ('replay', 2, 'b', now())"
         )
@@ -1226,25 +938,21 @@ defmodule KickTracker.Collector.BackfillReplayTest do
         assert :ok = Writer.drain(writer)
         heartbeat!("collector-a", 1, %{"depth" => 0, "oldest_at" => nil})
         pass(now + 300)
-        assert chat(c) == %{(m * 1.0) => 3}
-        assert Repo.query!("SELECT messages FROM chat_minute_users").rows == [[3]]
-        assert Repo.query!("SELECT messages FROM chat_stream_users").rows == [[3]]
+        assert times("viewer_samples", c) == [m * 1.0, m + 65.0]
+        assert imported(c, "api") == [{m + 65.0, m + 65.0}]
       end
     end
 
-    test "a collector unheard of for a day, or the shadow's row, doesn't hold chat back", %{
-      c: c,
-      sc: sc,
-      ss: ss
-    } do
+    test "a collector unheard of for a day, or the shadow's row, doesn't hold the readings back",
+         %{c: c, sc: sc, ss: ss} do
       heartbeat!("collector-a", 86_401, %{"depth" => 1, "oldest_at" => at(60)})
       heartbeat!("shadow", 1, %{"depth" => 1, "oldest_at" => at(60)})
       Repo.query!("UPDATE collector_nodes SET state = 'shadow' WHERE id = 'shadow'")
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, ss, 120, 3)
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
+      shadow_sample!(sc, ss, 120)
       pass(900)
-      assert chat(c) == %{120.0 => 3}
+      assert times("viewer_samples", c) == [120.0]
     end
 
     test "a source failing pass after pass is counted, logged and kept on the shadow's row", %{
@@ -1256,20 +964,20 @@ defmodule KickTracker.Collector.BackfillReplayTest do
         "INSERT INTO collector_nodes (id, state, epoch, started_at, heartbeat_at, status) VALUES ('shadow-a', 'leader', 1, now(), now(), '{}')"
       )
 
-      for source <- ["api", "chat"] do
-        mark!(c, source, [0, 600])
-        shadow_cover!(sc, source, 0, 600)
-      end
-
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
       shadow_sample!(sc, ss, 120)
-      shadow_chat!(sc, ss, 120, 3)
+      covered!(c, "followers", at(-3600), at(-2700))
+      covered!(c, "followers", at(300), at(300))
+      shadow_cover!(sc, "followers", -3600, 300)
+      shadow_reading!(sc, "followers", -1500)
 
       Repo.query!(
-        "CREATE FUNCTION fail_users() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no users today'; END $$"
+        "CREATE FUNCTION fail_followers() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no followers today'; END $$"
       )
 
       Repo.query!(
-        "CREATE TRIGGER fail_users BEFORE INSERT ON kick_users FOR EACH STATEMENT EXECUTE FUNCTION fail_users()"
+        "CREATE TRIGGER fail_followers BEFORE INSERT ON coverage FOR EACH ROW WHEN (NEW.collector = 'shadow' AND NEW.source = 'followers') EXECUTE FUNCTION fail_followers()"
       )
 
       failing = fn ->
@@ -1279,9 +987,13 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       end
 
       log = capture_log(fn -> assert %{failed: 1} = pass(900) end)
-      assert log =~ "[error]" and log =~ "chat of channel #{c.id}" and log =~ "no users today"
+
+      assert log =~ "[error]" and log =~ "followers of channel #{c.id}" and
+               log =~ "no followers today"
+
       # The other sources go on.
       assert times("viewer_samples", c) == [120.0]
+      assert times("follower_samples", c) == []
       [["1", since]] = failing.()
       assert %{failed: 1} = pass(1200)
       assert failing.() == [["1", since]]
@@ -1289,9 +1001,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert [%{backfill_failing_since: %DateTime{}}] =
                Enum.filter(KickTracker.Alerts.collectors(), &(&1.id == "shadow"))
 
-      Repo.query!("DROP TRIGGER fail_users ON kick_users")
+      Repo.query!("DROP TRIGGER fail_followers ON coverage")
       assert %{failed: 0} = pass(1500)
-      assert chat(c) == %{120.0 => 3}
+      assert times("follower_samples", c) == [-1500.0]
       assert failing.() == [["0", nil]]
     end
   end
@@ -1318,39 +1030,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
     defp live(c), do: for(%{channel_id: id} = s <- Reports.live_now(), id == c.id, do: s)
 
-    test "a chat minute of a stream we lack waits for it, and makes none", %{c: c, sc: sc} do
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      s2 = shadow_stream!(sc, 70, 250)
-      shadow_chat!(sc, s2, 120, 3)
-
-      # One the shadow counts in no stream is copied with none.
-      OtherSide.query!(
-        "INSERT INTO chat_minutes (channel_id, minute, messages, chatters) VALUES ($1, $2, 2, 1)",
-        [sc, at(300)]
-      )
-
-      assert %{filled: 3, skipped: 1} = pass(900)
-      assert %{filled: 0, skipped: 1} = pass(1200)
-      assert streams(c) == [[-7200.0, nil, nil]]
-      assert chat(c) == %{300.0 => 2}
-      # Nothing vouches for the minute that waits.
-      assert imported(c, "chat") == [{60.0, 60.0}, {180.0, 540.0}]
-
-      # Once the stream is ours, the minute joins it.
-      id = stream!(c, at(70), at(250))
-      assert %{filled: 2, skipped: 0} = pass(1500)
-      assert chat(c) == %{120.0 => 3, 300.0 => 2}
-      assert imported(c, "chat") == [{60.0, 60.0}, {120.0, 120.0}, {180.0, 540.0}]
-
-      assert Repo.query!("SELECT stream_id FROM chat_minutes WHERE minute = $1", [at(120)]).rows ==
-               [[id]]
-
-      assert Repo.query!("SELECT stream_id, messages FROM chat_stream_users").rows == [[id, 3]]
-      assert [[%{"stream_ids" => [^id]}]] = Enum.take(jobs(), -1)
-    end
-
-    test "a stream the shadow has and we lack: its readings and minutes wait for ours", %{
+    test "a stream the shadow has and we lack: its readings wait for ours", %{
       c: c,
       sc: sc,
       ss: ss
@@ -1362,51 +1042,43 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       # Ours ended before the outage, by our own polls; the shadow's copy too.
       Stats.apply_stream(c.id, {:close, at(-7200), at(0), :poll})
       ended!(ss, 0)
-
-      for source <- ["api", "chat"] do
-        mark!(c, source, [0, 600])
-        shadow_cover!(sc, source, 0, 720)
-      end
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 720)
 
       # A whole stream inside our hole, with a title change.
       s2 = shadow_stream!(sc, 90, 240)
       for s <- [120, 180, 240], do: shadow_sample!(sc, s2, s)
-      shadow_chat!(sc, s2, 120, 3)
 
       OtherSide.query!(
         "INSERT INTO stream_changes (stream_id, occurred_at, field, new_value, source) VALUES ($1, $2, 'title', 'sample title', 'poll')",
         [s2, at(100)]
       )
 
-      log = capture_log(fn -> assert %{filled: 4, skipped: 4} = pass(1290) end)
-      assert log =~ "4 of the shadow's readings and chat minutes not copied"
+      log = capture_log(fn -> assert %{filled: 1, skipped: 3} = pass(1290) end)
+      assert log =~ "3 of the shadow's readings not copied"
       # Nothing of that stream is here, and nothing vouches for its time.
-      assert times("viewer_samples", c) == [] and chat(c) == %{}
+      assert times("viewer_samples", c) == []
       assert streams(c) == [[-7200.0, 0.0, "poll"]]
       assert Repo.query!("SELECT count(*) FROM stream_changes").rows == [[0]]
       assert live(c) == []
       # Offline as the shadow saw, from a cadence after the stream's last
-      # reading: what that reading says of [240, 300) waits with it. Quiet
-      # around the minute that waits.
+      # reading: what that reading says of [240, 300) waits with it.
       assert imported(c, "api") == [{300.0, 540.0}]
       assert Series.covered_fraction(c.id, "api", at(240), at(300)) == 0.0
-      assert imported(c, "chat") == [{60.0, 60.0}, {180.0, 540.0}, {660.0, 720.0}]
       assert jobs() == []
 
       # Pass after pass the same, and said once.
       before = everything()
-      log = capture_log(fn -> assert %{filled: 0, skipped: 4} = pass(1590) end)
+      log = capture_log(fn -> assert %{filled: 0, skipped: 3} = pass(1590) end)
       refute log =~ "not copied"
       assert everything() == before
 
       # Kick's end event reaches us (spooled, or replayed): the stream is ours now.
       Stats.apply_stream(c.id, {:close, at(90), at(240), :event})
       id = our_stream(c, 90)
-      assert %{filled: 5, skipped: 0} = pass(1890)
+      assert %{filled: 3, skipped: 0} = pass(1890)
       assert times("viewer_samples", c) == [120.0, 180.0, 240.0]
       assert Repo.query!("SELECT DISTINCT stream_id FROM viewer_samples").rows == [[id]]
-      assert chat(c) == %{120.0 => 3}
-      assert Repo.query!("SELECT stream_id FROM chat_minutes").rows == [[id]]
 
       assert imported(c, "api") == [
                {120.0, 120.0},
@@ -1419,7 +1091,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert streams(c) == [[-7200.0, 0.0, "poll"], [90.0, 240.0, "event"]]
       assert Repo.query!("SELECT count(*) FROM stream_changes").rows == [[0]]
       assert live(c) == []
-      assert [[%{"stream_ids" => [^id]}], [%{"stream_ids" => [^id]}]] = jobs()
+      assert [[%{"stream_ids" => [^id]}]] = jobs()
 
       before = everything()
       assert %{filled: 0, skipped: 0} = pass(2190)
@@ -1547,13 +1219,13 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
     test "the shadow lost while a pass reads it: what was copied has its job, the rest the next pass",
          %{c: c, sc: sc, ss: ss} do
-      for source <- ["api", "chat"] do
-        mark!(c, source, [0, 600])
-        shadow_cover!(sc, source, 0, 600)
-      end
-
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
       shadow_sample!(sc, ss, 120)
-      shadow_chat!(sc, ss, 180, 3)
+      covered!(c, "followers", at(-3600), at(-2700))
+      covered!(c, "followers", at(300), at(300))
+      shadow_cover!(sc, "followers", -3600, 300)
+      shadow_reading!(sc, "followers", -1500)
       id = our_stream(c, -7200)
 
       before = ours_alone()
@@ -1562,7 +1234,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                Remote.snapshot(OtherSide.url(), fn shadow ->
                  Backfill.run(
                    fn sql, params ->
-                     if sql =~ "FROM chat_minutes m", do: raise("connection lost")
+                     if sql =~ "FROM follower_samples", do: raise("connection lost")
                      shadow.(sql, params)
                    end,
                    now: at(900),
@@ -1576,17 +1248,17 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       assert imported(c, "api") == [{120.0, 120.0}]
       assert [[%{"channel_id" => channel_id, "stream_ids" => [^id]}]] = jobs()
       assert channel_id == c.id
-      assert chat(c) == %{}
+      assert times("follower_samples", c) == []
 
       # The next pass has nothing left of the first piece, and does the other.
-      assert %{filled: 2, failed: 0} = pass(1200)
-      assert chat(c) == %{180.0 => 3}
-      assert [_, [%{"stream_ids" => [^id]}]] = jobs()
+      assert %{filled: 1, failed: 0} = pass(1200)
+      assert times("follower_samples", c) == [-1500.0]
+      assert [_, [%{"stream_ids" => []}]] = jobs()
       run_jobs!()
 
-      assert [[1, 500, 3]] =
+      assert [[1, 500]] =
                Repo.query!(
-                 "SELECT samples, peak_viewers, messages FROM stream_stats WHERE stream_id = $1",
+                 "SELECT samples, peak_viewers FROM stream_stats WHERE stream_id = $1",
                  [id]
                ).rows
 
@@ -1597,14 +1269,13 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
     test "a rollup job that can't be queued: nothing is copied without it, and the next pass copies",
          %{c: c, sc: sc, ss: ss} do
-      for source <- ["api", "followers", "chat"] do
+      for source <- ["api", "followers"] do
         mark!(c, source, [0, 3600])
         shadow_cover!(sc, source, 0, 3600)
       end
 
       shadow_sample!(sc, ss, 120)
       shadow_reading!(sc, "followers", 900)
-      shadow_chat!(sc, ss, 180, 3)
 
       Repo.query!(
         "CREATE FUNCTION fail_jobs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no jobs today'; END $$"
@@ -1615,18 +1286,16 @@ defmodule KickTracker.Collector.BackfillReplayTest do
       )
 
       before = everything()
-      log = capture_log(fn -> assert %{filled: 0, failed: 3} = pass(4500) end)
+      log = capture_log(fn -> assert %{filled: 0, failed: 2} = pass(4500) end)
       assert log =~ "no jobs today"
       # Each piece is one transaction: no row, no period, no job.
       assert everything() == before
 
       Repo.query!("DROP TRIGGER fail_jobs ON oban_jobs")
-      assert %{failed: 0, filled: filled} = pass(4800)
-      assert filled > 0
+      assert %{failed: 0, filled: 2} = pass(4800)
       assert times("viewer_samples", c) == [120.0]
       assert times("follower_samples", c) == [900.0]
-      assert chat(c) == %{180.0 => 3}
-      assert length(jobs()) == 3
+      assert length(jobs()) == 2
     end
 
     test "a rollup job its node died under is queued again by the next run, and rebuilds",
@@ -1817,9 +1486,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
             [7_200_000 + i, "somestreamer#{i}"]
           )
 
-        # Silence the shadow heard: recorded, with nothing to roll up.
-        shadow_cover!(shadow_id, "chat", 0, 300)
-        mark!(main, "chat", [0, 360])
+        # Offline as the shadow saw: recorded, with nothing to roll up.
+        shadow_cover!(shadow_id, "api", 0, 300)
+        mark!(main, "api", [0, 360])
       end
 
       mark!(c, "api", [0, 600])
@@ -1836,16 +1505,16 @@ defmodule KickTracker.Collector.BackfillReplayTest do
         "INSERT INTO collector_nodes (id, state, epoch, started_at, heartbeat_at, status) VALUES ('shadow-a', 'leader', 1, now(), now(), '{}')"
       )
 
-      mark!(c, "chat", [0, 600])
-      shadow_cover!(sc, "chat", 0, 600)
-      shadow_chat!(sc, ss, 120, 3)
+      mark!(c, "api", [0, 600])
+      shadow_cover!(sc, "api", 0, 600)
+      shadow_sample!(sc, ss, 120)
 
       Repo.query!(
-        "CREATE FUNCTION fail_users() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no users today'; END $$"
+        "CREATE FUNCTION fail_api() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no readings today'; END $$"
       )
 
       Repo.query!(
-        "CREATE TRIGGER fail_users BEFORE INSERT ON kick_users FOR EACH STATEMENT EXECUTE FUNCTION fail_users()"
+        "CREATE TRIGGER fail_api BEFORE INSERT ON coverage FOR EACH ROW WHEN (NEW.collector = 'shadow') EXECUTE FUNCTION fail_api()"
       )
 
       last = fn ->
@@ -1858,7 +1527,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
 
       assert %{failed: 1, blocked: []} = pass(900)
       assert %{"failed_passes" => 1, "failing_since" => since} = last.()
-      Repo.query!("DROP TRIGGER fail_users ON kick_users")
+      Repo.query!("DROP TRIGGER fail_api ON coverage")
 
       heartbeat!("collector-b", 0, %{"unavailable" => true})
       assert %{failed: 0, filled: 0, blocked: ["collector-b"]} = pass(1200)
@@ -1871,7 +1540,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
              } = last.()
 
       assert blocked_since != nil
-      assert chat(c) == %{}
+      assert times("viewer_samples", c) == []
 
       Repo.query!("DELETE FROM collector_nodes WHERE id = 'collector-b'")
       assert %{failed: 0, blocked: []} = pass(1500)
@@ -1883,7 +1552,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                "blocked_since" => nil
              } = last.()
 
-      assert chat(c) == %{120.0 => 3}
+      assert times("viewer_samples", c) == [120.0]
     end
   end
 
@@ -2167,13 +1836,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
               appears <- list_of(one_of([constant(nil), integer(0..4)]), length: 2),
               viewers <-
                 list_of(frequency([{9, integer(50..150)}, {1, constant(5000)}]), length: 61),
-              chat <- uniq_list_of(integer(0..59), min_length: 4, max_length: 12),
-              counts <- list_of(integer(1..5), length: 12),
-              streamless <- list_of(boolean(), length: 12),
               passes <- list_of(integer(2000..6000), min_length: 1, max_length: 4),
-              # Half the time the passes before the last copy chat a few
-              # chatters' rows at a time, leaving the rest for later ones.
-              piece <- one_of([constant(200_000), integer(1..3)]),
               max_runs: 20,
               # A run takes over half a second: a failure is reported
               # before the smallest input is found.
@@ -2197,11 +1860,6 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                   "INSERT INTO channels (kick_user_id, slug, timezone, tracked_since, active, public, inserted_at, updated_at) VALUES (7100001, 'somestreamer', 'Etc/UTC', now(), true, true, now(), now()) RETURNING id"
                 )
 
-              OtherSide.query!(
-                "INSERT INTO kick_users (id, username, seen_at) VALUES ($1, 'someone', now())",
-                [@user]
-              )
-
               theirs =
                 for {start, finish} <- Enum.zip([-7200 | starts], starts ++ [nil]),
                     into: %{},
@@ -2216,37 +1874,13 @@ defmodule KickTracker.Collector.BackfillReplayTest do
               for {x, v} <- polls, do: shadow_sample!(sc, theirs[stream_at.(x)], x, v)
               vouched = runs(Enum.map(polls, &elem(&1, 0)))
 
-              for source <- ["api", "chat"],
-                  {from, to} <- vouched,
-                  do: shadow_cover!(sc, source, from, to)
-
-              minutes =
-                for {k, i} <- Enum.with_index(chat),
-                    m = 1800 + k * 60,
-                    up?.(shadow_down, m),
-                    do:
-                      {m, Enum.at(counts, i),
-                       if(Enum.at(streamless, i), do: nil, else: stream_at.(m))}
-
-              for {m, n, start} <- minutes do
-                OtherSide.query!(
-                  "INSERT INTO chat_minutes (channel_id, minute, stream_id, messages, chatters) VALUES ($1, $2, $3, $4, 1)",
-                  [sc, at(m), start && theirs[start], n]
-                )
-
-                OtherSide.query!(
-                  "INSERT INTO chat_minute_users (channel_id, minute, user_id, messages) VALUES ($1, $2, $3, $4)",
-                  [sc, at(m), @user, n]
-                )
-              end
+              for {from, to} <- vouched, do: shadow_cover!(sc, "api", from, to)
 
               # --- our side, with its rollups as they stood before any pass
               marks = for k <- 0..60, x = 1800 + k * 60, up?.(down, x), do: x
               native = runs(marks)
 
-              for source <- ["api", "chat"],
-                  {from, to} <- native,
-                  do: covered!(c, source, at(from), at(to))
+              for {from, to} <- native, do: covered!(c, "api", at(from), at(to))
 
               own = for x <- marks, stream_at.(x) == -7200, ended == nil or x <= ended, do: x
               samples!(c, a, for(x <- own, do: {at(x), 100}))
@@ -2273,7 +1907,7 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                     Rollups.stream_stats(stream!(c, at(start), finish && at(finish)))
                   end
 
-                  pass(p, chat_rows: if(p == 9800, do: 200_000, else: piece))
+                  pass(p)
                 end
 
               # --- what must be here, from the inputs alone
@@ -2283,20 +1917,9 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                 Enum.any?(native, fn {from, to} -> from <= x and x < to + 60 end)
               end
 
-              cut? = fn m ->
-                Enum.any?(native, fn {from, to} -> from < m + 60 and m < to + 60 end)
-              end
-
-              heard? = fn m -> Enum.any?(vouched, fn {from, to} -> from <= m and m <= to end) end
-
               {expected, waiting} =
                 for({x, _} <- polls, not ours?.(x), do: {x * 1.0, stream_at.(x)})
                 |> Enum.split_with(fn {_, start} -> start in have end)
-
-              {copied, held} =
-                minutes
-                |> Enum.filter(fn {m, _, _} -> not cut?.(m) and heard?.(m) end)
-                |> Enum.split_with(fn {_, _, start} -> start == nil or start in have end)
 
               # Every reading of a stream of ours outside our periods, in
               # its stream, once; none of a stream we lack.
@@ -2312,43 +1935,8 @@ defmodule KickTracker.Collector.BackfillReplayTest do
               # Each with a claim of its own, and no claim for one that waits.
               assert imported(c, "api") == Enum.sort(for {x, _} <- expected, do: {x, x})
 
-              # Every whole minute heard by the shadow and not by us, with
-              # its count, in its stream; none of a stream we lack, nor a
-              # claim over it.
-              assert chat(c) == Map.new(copied, fn {m, n, _} -> {m * 1.0, n} end)
-
-              assert Map.new(
-                       Repo.query!(
-                         "SELECT m.minute, s.started_at FROM chat_minutes m LEFT JOIN streams s ON s.id = m.stream_id WHERE m.channel_id = $1",
-                         [c.id]
-                       ).rows,
-                       fn [m, start] -> {round(secs(m)), start && round(secs(start))} end
-                     ) == Map.new(copied, fn {m, _, start} -> {m, start} end)
-
-              periods = imported(c, "chat")
-
-              claimed? = fn m ->
-                Enum.any?(periods, fn {from, to} -> from <= m and m <= to end)
-              end
-
-              for {m, _, _} <- copied, do: assert(claimed?.(m))
-              for {m, _, _} <- held, do: refute(claimed?.(m))
-
-              # No message counted twice, however many passes.
-              assert Map.new(
-                       Repo.query!(
-                         "SELECT s.started_at, u.messages FROM chat_stream_users u JOIN streams s ON s.id = u.stream_id WHERE s.channel_id = $1",
-                         [c.id]
-                       ).rows,
-                       fn [start, n] -> {round(secs(start)), n} end
-                     ) ==
-                       Enum.reduce(copied, %{}, fn
-                         {_, _, nil}, acc -> acc
-                         {_, n, start}, acc -> Map.update(acc, start, n, &(&1 + n))
-                       end)
-
               # What waits is said.
-              assert List.last(summaries).skipped == length(waiting) + length(held)
+              assert List.last(summaries).skipped == length(waiting)
 
               # Every copied row is in a job of its channel, with its
               # stream, whose span is bounded by what was copied.
@@ -2376,29 +1964,19 @@ defmodule KickTracker.Collector.BackfillReplayTest do
                       end)
                     )
 
-              for {m, _, start} <- copied,
-                  do:
-                    assert(
-                      Enum.any?(spans, fn {from, to, of} ->
-                        from <= m and m < to and (start == nil or ids[start] in of)
-                      end)
-                    )
-
               # A pass over the same input changes nothing.
               before = everything()
               assert %{filled: 0} = pass(10_100)
               assert everything() == before
 
               # The queued jobs leave the derived tables as a rebuild of
-              # everything would (`new_chatters` aside: a chatter copied
-              # into an earlier stream is not recounted in later ones,
-              # project.md §10.5).
+              # everything would.
               run_jobs!()
 
               derived = fn ->
                 for sql <- [
-                      "SELECT hour, samples, avg_viewers, peak_viewers, hours_watched, chat_minutes, messages FROM hourly_stats WHERE channel_id = $1 ORDER BY hour",
-                      "SELECT stream_id, samples, avg_viewers, peak_viewers, hours_watched, unique_chatters, messages FROM stream_stats WHERE channel_id = $1 ORDER BY stream_id",
+                      "SELECT hour, samples, avg_viewers, peak_viewers, hours_watched FROM hourly_stats WHERE channel_id = $1 ORDER BY hour",
+                      "SELECT stream_id, samples, avg_viewers, peak_viewers, hours_watched FROM stream_stats WHERE channel_id = $1 ORDER BY stream_id",
                       "SELECT observed_at, reason FROM viewer_flags WHERE channel_id = $1 ORDER BY observed_at"
                     ],
                     do: Repo.query!(sql, [c.id]).rows

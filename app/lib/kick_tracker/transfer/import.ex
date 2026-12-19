@@ -72,9 +72,6 @@ defmodule KickTracker.Transfer.Import do
 
   # sobelow_skip ["SQL.Query"]
   defp merge(manifest, work_dir) do
-    # The privacy lock before any kick_users row, the order the backfill
-    # takes them in: the other order deadlocks against it.
-    Privacy.lock!()
     staged = Map.new(Transfer.tables(), &{&1, stage(&1, work_dir)})
 
     {added, new_channels} =

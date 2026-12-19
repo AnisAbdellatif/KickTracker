@@ -2,14 +2,13 @@ defmodule KickTracker.Collector.BackfillModelTest do
   @moduledoc """
   `BackfillPlan` run pass after pass over a model of both collectors:
   outages, failed polls, late polls (the shadow's at a phase that may move
-  from one poll to the next), journals that commit late (in order),
-  chat messages heard by either side, a channel the shadow saw live or
-  offline, passes at random times and repeated. Once everything is
-  committed, what the passes imported is what one pass over the final
-  state imports (offline periods recorded in pieces may miss a sliver
-  shorter than a cadence where the shadow's coverage stopped), a repeated
-  pass changes nothing, every claim is backed by evidence and no chat
-  minute is counted twice; every copied reading's claim is covered by what
+  from one poll to the next), journals that commit late (in order), a
+  channel the shadow saw live or offline, passes at random times and
+  repeated. Once everything is committed, what the passes imported is
+  what one pass over the final state imports (offline periods recorded in
+  pieces may miss a sliver shorter than a cadence where the shadow's
+  coverage stopped), a repeated pass changes nothing, every claim is
+  backed by evidence, and every copied reading's claim is covered by what
   was recorded for it.
 
   `Coverage.mark/5` is modelled here as it works (extends the latest row
@@ -30,8 +29,7 @@ defmodule KickTracker.Collector.BackfillModelTest do
   @configs [
     {"api", 60, 150, 120},
     {"subscribers", 300, 660, 120},
-    {"followers", 900, 1000, 120},
-    {"chat", 60, 150, 240}
+    {"followers", 900, 1000, 120}
   ]
 
   defp t(s), do: DateTime.add(@t0, s)
@@ -51,7 +49,6 @@ defmodule KickTracker.Collector.BackfillModelTest do
             shadow_delay <- cycle.(0..300),
             phase <- integer(0..(pad - 1)),
             shadow_jitter <- list_of(one_of([constant(0), integer(0..(pad - 1))]), length: 40),
-            messages <- list_of(integer(0..(@span - 1)), max_length: 30),
             passes <- list_of(integer(60..(@span + 900)), max_length: 15),
             repeat <- list_of(integer(0..14), max_length: 3),
             offline <- boolean(),
@@ -73,22 +70,9 @@ defmodule KickTracker.Collector.BackfillModelTest do
             up?.(shadow_down, x),
             do: {x, {:mark, x, true}}
 
-      rows_of = fn downs ->
-        if source == "chat",
-          do:
-            for(
-              {m, n} <-
-                messages
-                |> Enum.filter(&up?.(downs, &1))
-                |> Enum.frequencies_by(&(div(&1, 60) * 60)),
-              do: {m + 61, {:row, m, n}}
-            ),
-          else: []
-      end
-
       world = %{
-        native: commit(native_marks ++ rows_of.(native_down), native_delay),
-        shadow: commit(shadow_marks ++ rows_of.(shadow_down), shadow_delay)
+        native: commit(native_marks, native_delay),
+        shadow: commit(shadow_marks, shadow_delay)
       }
 
       times = Enum.sort(passes ++ Enum.map(repeat, &at.(passes ++ [0], &1)))
@@ -100,13 +84,10 @@ defmodule KickTracker.Collector.BackfillModelTest do
       assert again == incremental
       # Passes over time import what one pass over the final state does.
       assert incremental.readings == reference.readings
-      assert incremental.copies == reference.copies
 
-      cond do
-        source == "chat" -> assert minutes(incremental) == minutes(reference)
-        source == "api" and offline -> offline_close!(incremental, reference, pad)
-        true -> assert incremental.pieces == MapSet.new()
-      end
+      if source == "api" and offline,
+        do: offline_close!(incremental, reference, pad),
+        else: assert(incremental.pieces == MapSet.new())
 
       evidence!(incremental, world, cfg)
     end
@@ -125,15 +106,7 @@ defmodule KickTracker.Collector.BackfillModelTest do
     |> elem(0)
   end
 
-  defp new_state,
-    do: %{
-      table: %{},
-      applied: 0,
-      native_rows: %{},
-      readings: MapSet.new(),
-      copies: MapSet.new(),
-      pieces: MapSet.new()
-    }
+  defp new_state, do: %{table: %{}, applied: 0, readings: MapSet.new(), pieces: MapSet.new()}
 
   defp pass(state, world, cfg, p) do
     state = apply_native(state, world.native, p, cfg.gap)
@@ -151,52 +124,33 @@ defmodule KickTracker.Collector.BackfillModelTest do
 
     imported = periods(state.table, :shadow)
 
-    cond do
-      cfg.source == "chat" ->
-        shadow_rows = for %{op: {:row, m, n}} <- shadow, into: %{}, do: {m, n}
+    if cfg.source == "api" and cfg.offline do
+      # Polls with no reading, and no stream.
+      pieces = BackfillPlan.offline(plan, imported, [], [])
+      state = insert(state, pieces)
+      %{state | pieces: Enum.into(pieces, state.pieces, fn {a, b} -> {s(a), s(b)} end)}
+    else
+      readings = for %{op: {:mark, x, true}} <- shadow, do: t(x)
 
-        local =
-          Map.merge(Map.new(state.copies, &{&1, shadow_rows[&1]}), state.native_rows)
-          |> Map.new(fn {m, n} -> {t(m), n} end)
+      ours =
+        for %{op: {:mark, x, true}} <- Enum.take(world.native, state.applied), do: t(x)
 
-        shadow_rows = Map.new(shadow_rows, fn {m, n} -> {t(m), n} end)
-        {copy, runs} = BackfillPlan.chat(BackfillPlan.minutes(plan), shadow_rows, local, imported)
-        %{insert(state, runs) | copies: Enum.into(Enum.map(copy, &s/1), state.copies)}
-
-      cfg.source == "api" and cfg.offline ->
-        # Polls with no reading, and no stream.
-        pieces = BackfillPlan.offline(plan, imported, [], [])
-        state = insert(state, pieces)
-        %{state | pieces: Enum.into(pieces, state.pieces, fn {a, b} -> {s(a), s(b)} end)}
-
-      true ->
-        readings = for %{op: {:mark, x, true}} <- shadow, do: t(x)
-
-        ours =
-          for %{op: {:mark, x, true}} <- Enum.take(world.native, state.applied), do: t(x)
-
-        have = Enum.map(state.readings, &t/1) ++ ours
-        {copy, cover} = BackfillPlan.readings(plan, readings, have, imported)
-        state = insert(state, Enum.map(cover, &{&1, &1}))
-        %{state | readings: Enum.into(Enum.map(copy, &s/1), state.readings)}
+      have = Enum.map(state.readings, &t/1) ++ ours
+      {copy, cover} = BackfillPlan.readings(plan, readings, have, imported)
+      state = insert(state, Enum.map(cover, &{&1, &1}))
+      %{state | readings: Enum.into(Enum.map(copy, &s/1), state.readings)}
     end
   end
 
   defp apply_native(state, ops, p, gap) do
     {now, _} = ops |> Enum.drop(state.applied) |> Enum.split_while(&(&1.committed <= p))
 
-    Enum.reduce(now, state, fn
-      %{op: {:row, m, n}}, st ->
-        %{st | native_rows: Map.put(st.native_rows, m, n), applied: st.applied + 1}
-
-      %{op: op}, st ->
-        %{st | table: mark_op(st.table, op, gap), applied: st.applied + 1}
+    Enum.reduce(now, state, fn %{op: op}, st ->
+      %{st | table: mark_op(st.table, op, gap), applied: st.applied + 1}
     end)
   end
 
   # Coverage.mark/5.
-  defp mark_op(table, {:row, _, _}, _gap), do: table
-
   defp mark_op(table, {:mark, x, ok}, gap) do
     latest = table |> Map.values() |> Enum.max_by(&{&1.from, &1.id}, fn -> nil end)
 
@@ -222,10 +176,6 @@ defmodule KickTracker.Collector.BackfillModelTest do
 
   defp periods(table, collector),
     do: for({_, %{ok: true, collector: ^collector} = r} <- table, do: {t(r.from), t(r.to)})
-
-  defp minutes(state),
-    do:
-      for({a, b} <- periods(state.table, :shadow), m <- s(a)..s(b)//60, into: MapSet.new(), do: m)
 
   # What the offline pieces claim outside our own periods: the passes'
   # never more than one final pass's, and short of it only by slivers.
@@ -279,7 +229,7 @@ defmodule KickTracker.Collector.BackfillModelTest do
 
     # Complete, from the inputs alone (not the planner's): every reading
     # the shadow made outside our periods is here once all has settled.
-    if cfg.source != "chat" and not (cfg.source == "api" and cfg.offline) do
+    if not (cfg.source == "api" and cfg.offline) do
       for %{op: {:mark, x, true}} <- world.shadow,
           not ours?.(x, x + 1),
           do: assert(x in state.readings)
@@ -290,35 +240,6 @@ defmodule KickTracker.Collector.BackfillModelTest do
       refute ours?.(a, claim_end)
       assert vouched?.(a, claim_end)
     end
-
-    if cfg.source == "chat", do: chat_evidence!(state, world, ours?, vouched?)
-  end
-
-  defp chat_evidence!(state, world, ours?, vouched?) do
-    shadow_rows = for %{op: {:row, m, n}} <- world.shadow, into: %{}, do: {m, n}
-
-    for m <- MapSet.union(minutes(state), state.copies) do
-      refute ours?.(m, m + 60)
-      assert vouched?.(m, m + 60)
-    end
-
-    # Silence recorded, then the shadow's row: copied by a later pass.
-    for m <- minutes(state), Map.has_key?(shadow_rows, m) do
-      # Ours recorded only when it is the shadow's own count.
-      if n = state.native_rows[m],
-        do: assert(n == shadow_rows[m]),
-        else: assert(m in state.copies)
-    end
-
-    # Complete, from the inputs alone: every minute of the shadow's wholly
-    # outside our periods and vouched for is here.
-    for {m, _} <- shadow_rows,
-        not ours?.(m, m + 60),
-        vouched?.(m, m + 60),
-        do: assert(m in state.copies or Map.has_key?(state.native_rows, m))
-
-    # Never a minute counted by both sides.
-    assert MapSet.disjoint?(state.copies, MapSet.new(Map.keys(state.native_rows)))
   end
 
   defp merge(ranges) do

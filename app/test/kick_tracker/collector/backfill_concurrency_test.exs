@@ -18,7 +18,6 @@ defmodule KickTracker.Collector.BackfillConcurrencyTest do
   alias KickTracker.Workers.Backfill
 
   @base ~U[2026-12-01 23:00:00.000000Z]
-  @user 424_242
   @empty {:ok, %{depth: 0, oldest_at: nil, buried: 0}}
 
   defp at(s), do: DateTime.add(@base, s, :second)
@@ -36,24 +35,18 @@ defmodule KickTracker.Collector.BackfillConcurrencyTest do
     id =
       unboxed(fn ->
         ch = channel!(kick_user_id: 7_100_002)
-        for s <- -600..0//60, do: Coverage.mark([ch.id], "chat", true, at(s), 150)
-        # The stream the shadow counts its minute in: ours too.
+        for s <- -600..0//60, do: Coverage.mark([ch.id], "api", true, at(s), 150)
+        # The stream the shadow's reading is of: ours too.
         stream!(ch, at(-7200))
         ch.id
       end)
 
     on_exit(fn ->
       unboxed(fn ->
-        Repo.query!(
-          "DELETE FROM chat_stream_users WHERE stream_id IN (SELECT id FROM streams WHERE channel_id = $1)",
-          [id]
-        )
-
-        for table <- ~w(coverage chat_minute_users chat_minutes streams),
+        for table <- ~w(coverage viewer_samples streams),
             do: Repo.query!("DELETE FROM #{table} WHERE channel_id = $1", [id])
 
         Repo.query!("DELETE FROM channels WHERE id = $1", [id])
-        Repo.query!("DELETE FROM kick_users WHERE id = $1", [@user])
         Repo.query!("DELETE FROM collector_nodes WHERE id = 'shadow'")
         Repo.query!("DELETE FROM oban_jobs WHERE worker = 'KickTracker.Workers.Reprocess'")
       end)
@@ -71,29 +64,19 @@ defmodule KickTracker.Collector.BackfillConcurrencyTest do
       )
 
     OtherSide.query!(
-      "INSERT INTO kick_users (id, username, seen_at) VALUES ($1, 'someone', now())",
-      [@user]
-    )
-
-    OtherSide.query!(
-      "INSERT INTO coverage (channel_id, source, from_at, to_at, ok) VALUES ($1, 'chat', $2, $3, true)",
+      "INSERT INTO coverage (channel_id, source, from_at, to_at, ok) VALUES ($1, 'api', $2, $3, true)",
       [sc, at(-600), at(1000)]
     )
 
     OtherSide.query!(
-      "INSERT INTO chat_minutes (channel_id, minute, stream_id, messages, chatters) VALUES ($1, $2, $3, 3, 1)",
+      "INSERT INTO viewer_samples (channel_id, observed_at, stream_id, viewers) VALUES ($1, $2, $3, 30)",
       [sc, at(120), ss]
-    )
-
-    OtherSide.query!(
-      "INSERT INTO chat_minute_users (channel_id, minute, user_id, messages) VALUES ($1, $2, $3, 3)",
-      [sc, at(120), @user]
     )
 
     %{id: id}
   end
 
-  test "the second is skipped while the first runs; chat isn't counted twice", %{id: id} do
+  test "the second is skipped while the first runs; a reading is copied once", %{id: id} do
     test = self()
 
     held = fn ->
@@ -108,18 +91,23 @@ defmodule KickTracker.Collector.BackfillConcurrencyTest do
     assert_receive {:holding, holder}, 5_000
     assert %{locked: true, filled: 0} = unboxed(fn -> pass() end)
     send(holder, :go)
-    assert %{filled: filled} = Task.await(first, 30_000)
-    assert filled > 0
+    assert %{filled: 1} = Task.await(first, 30_000)
     assert %{filled: 0} = unboxed(fn -> pass() end)
 
     unboxed(fn ->
-      assert Repo.query!("SELECT messages FROM chat_minute_users WHERE channel_id = $1", [id]).rows ==
-               [[3]]
+      assert Repo.query!(
+               "SELECT observed_at, viewers FROM viewer_samples WHERE channel_id = $1",
+               [id]
+             ).rows == [[at(120), 30]]
 
       assert Repo.query!(
-               "SELECT u.messages FROM chat_stream_users u JOIN streams s ON s.id = u.stream_id WHERE s.channel_id = $1",
+               "SELECT count(*) FROM coverage WHERE channel_id = $1 AND collector = 'shadow'",
                [id]
-             ).rows == [[3]]
+             ).rows == [[1]]
+
+      assert Repo.query!("SELECT count(*) FROM oban_jobs WHERE worker = $1", [
+               "KickTracker.Workers.Reprocess"
+             ]).rows == [[1]]
     end)
   end
 end

@@ -40,63 +40,6 @@ defmodule KickTracker.Stats.ChatTest do
     assert rows("chat_stream_users", ["user_id"]) == []
   end
 
-  describe "a minute counted elsewhere (insert_chat/2)" do
-    setup do
-      c = channel!()
-      stream = Stats.apply_stream(c.id, {:open, ~U[2026-01-05 19:00:00.000000Z]})
-      # Three chatters counted there; two of them removed since.
-      minute = %{
-        minute: @m,
-        stream_id: stream,
-        messages: 7,
-        chatters: 3,
-        users: %{1 => u(2, 0, 59)}
-      }
-
-      Stats.insert_chat(c.id, [minute])
-      %{c: c, stream: stream, minute: minute}
-    end
-
-    defp chat do
-      for table <- ~w(chat_minutes chat_minute_users chat_stream_users),
-          do: Repo.query!("SELECT * FROM #{table} ORDER BY 1, 2").rows
-    end
-
-    test "is inserted with its totals as counted there", %{stream: stream} do
-      assert [%{messages: 7, chatters: 3, stream_id: ^stream}] = rows("chat_minutes", ["minute"])
-      assert [%{user_id: 1, messages: 2}] = rows("chat_minute_users", ["user_id"])
-      assert [%{user_id: 1, messages: 2}] = rows("chat_stream_users", ["user_id"])
-    end
-
-    test "is never added to a minute we have: the call raises, and its transaction rolls back",
-         %{c: c, minute: minute} do
-      before = chat()
-
-      # The same again, another chatter of the minute, a minute of our own.
-      Stats.write_chat(c.id, [
-        %{minute: DateTime.add(@m, 60), stream_id: nil, users: %{1 => u(1, 61, 61)}}
-      ])
-
-      ours = %{
-        minute
-        | minute: DateTime.add(@m, 60),
-          stream_id: nil,
-          users: %{2 => u(1, 60, 119)}
-      }
-
-      native = chat()
-      assert native != before
-
-      for again <- [minute, %{minute | users: %{2 => u(1, 0, 59)}}, ours] do
-        assert_raise RuntimeError, ~r/there already/, fn ->
-          Repo.transaction(fn -> Stats.insert_chat(c.id, [again]) end)
-        end
-
-        assert chat() == native
-      end
-    end
-  end
-
   test "chat_minute_users is dropped after 90 days" do
     %{rows: [[config]]} =
       Repo.query!(

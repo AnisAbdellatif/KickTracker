@@ -1,8 +1,8 @@
 defmodule KickTracker.Collector.BackfillPlan do
   @moduledoc """
   What the shadow collector may fill (project.md §10.5), pure: for one
-  channel and one source, which of the shadow's readings and chat minutes
-  to copy, and which `coverage` to record for them.
+  channel and one polled source, which of the shadow's readings to copy,
+  and which `coverage` to record for them.
 
   Coverage is evidence, not data: a period of working outcomes `{from, to}`
   vouches for `[from, to + pad)` (one cadence past its last outcome, as
@@ -20,9 +20,6 @@ defmodule KickTracker.Collector.BackfillPlan do
     * **A polled reading** at `t` is copied with coverage `from_at = to_at = t`,
       which vouches for `[t, t + pad)`: only once the part of that claim
       outside our periods is settled and vouched for by the shadow.
-    * **A chat minute** `[m, m + 60)` is copied (or, if the shadow vouches
-      for it and has no row, recorded as observed silence) only when the
-      whole minute is a candidate.
     * **Evidence already here** (a pass that copied and died before
       recording it) is recorded, not copied again; inside a range the
       first backfill imported, our own reading wins over the shadow's
@@ -52,8 +49,6 @@ defmodule KickTracker.Collector.BackfillPlan do
           from: integer(),
           holes: [hole()]
         }
-
-  @minute 60_000_000
 
   @doc """
   The plan for one channel and source. `native` are our working periods
@@ -214,68 +209,6 @@ defmodule KickTracker.Collector.BackfillPlan do
     Enum.reverse(if rest < b, do: [{rest, b} | pieces], else: pieces)
   end
 
-  @doc "The whole UTC minutes inside candidate ranges, oldest first."
-  @spec minutes(t()) :: [DateTime.t()]
-  def minutes(%__MODULE__{holes: holes}) do
-    for h <- holes,
-        {a, b} <- h.ranges,
-        first = ceil_minute(a),
-        last = floor_minute(b) - @minute,
-        first <= last,
-        m <- first..last//@minute,
-        do: dt(m)
-  end
-
-  @doc """
-  The chat decision over candidate `minutes`. `shadow` and `local` map the
-  minutes each side has a row for to its message count; `imported`
-  are our coverage periods imported from the shadow. Returns the minutes
-  to copy (the shadow's row where we have none: a minute recorded as
-  quiet is revisited) and the coverage to record, `{first, last}`, joined
-  only when consecutive, for minutes not yet imported: copied, quiet on
-  both sides, or with our row equal to the shadow's (a pass that copied it
-  and died before recording it). Our row that differs (a minute we heard
-  part of) is ours and not recorded.
-  """
-  @spec chat([DateTime.t()], %{DateTime.t() => integer()}, %{DateTime.t() => integer()}, [
-          range()
-        ]) :: {[DateTime.t()], [range()]}
-  def chat(minutes, shadow, local, imported) do
-    shadow = Map.new(shadow, fn {m, n} -> {us(m), n} end)
-    local = Map.new(local, fn {m, n} -> {us(m), n} end)
-    imported = Enum.map(imported, fn {a, b} -> {us(a), us(b)} end)
-
-    decided =
-      for m <- Enum.map(minutes, &us/1) do
-        done? = Enum.any?(imported, fn {a, b} -> a <= m and m <= b end)
-
-        {copy?, heard?} =
-          case {Map.fetch(local, m), Map.fetch(shadow, m)} do
-            {{:ok, n}, {:ok, n}} -> {false, true}
-            {{:ok, _}, _} -> {false, false}
-            {:error, {:ok, _}} -> {true, true}
-            {:error, :error} -> {false, true}
-          end
-
-        {m, copy?, heard? and not done?}
-      end
-
-    copy = for {m, true, _} <- decided, do: dt(m)
-
-    runs =
-      decided
-      |> Enum.reduce([], fn
-        {m, _, true}, [{first, last} | rest] when last + @minute == m -> [{first, m} | rest]
-        {m, _, true}, acc -> [{m, m} | acc]
-        {_, _, false}, acc -> [:break | acc]
-      end)
-      |> Enum.reject(&(&1 == :break))
-      |> Enum.reverse()
-      |> Enum.map(fn {a, b} -> {dt(a), dt(b)} end)
-
-    {copy, runs}
-  end
-
   @doc "Overlapping or touching ranges joined, sorted."
   @spec merge([{integer(), integer()}]) :: [{integer(), integer()}]
   def merge(ranges) do
@@ -309,9 +242,6 @@ defmodule KickTracker.Collector.BackfillPlan do
   defp max_lo(a, x), do: max(a, x)
   defp min_hi(nil, x), do: x
   defp min_hi(b, x), do: min(b, x)
-
-  defp ceil_minute(t), do: -floor_minute(-t)
-  defp floor_minute(t), do: Integer.floor_div(t, @minute) * @minute
 
   defp us(%DateTime{} = t), do: DateTime.to_unix(t, :microsecond)
   defp dt(us), do: DateTime.from_unix!(us, :microsecond)

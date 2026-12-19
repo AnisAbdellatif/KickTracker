@@ -2,7 +2,7 @@ defmodule KickTracker.Collector.BackfillPlanTest do
   @moduledoc """
   What the shadow may fill, pure: our holes from our own periods only,
   inside what the shadow vouches for and settled, with claims no larger
-  than the readings and whole minutes copied with them.
+  than the readings copied with them.
   """
 
   use ExUnit.Case, async: true
@@ -55,14 +55,6 @@ defmodule KickTracker.Collector.BackfillPlanTest do
       assert BackfillPlan.offline(second, [], [], []) == [r(360, 480.46)]
       # Live, what is left between the readings is shorter than a cadence.
       assert BackfillPlan.offline(second, [r(392, 392), r(452, 452), r(512, 512)], [], []) == []
-    end
-
-    test "the chat minute 23:08 is copied once settled (four minutes)", ctx do
-      assert BackfillPlan.minutes(plan(ctx.native, ctx.shadow, 60, t(600.75), settle_s: 240)) ==
-               []
-
-      assert BackfillPlan.minutes(plan(ctx.native, ctx.shadow, 60, t(900.75), settle_s: 240)) ==
-               [t(360), t(420), t(480)]
     end
   end
 
@@ -136,7 +128,6 @@ defmodule KickTracker.Collector.BackfillPlanTest do
       p = plan([r(0, 60), r(123, 600)], [r(0, 600)], 60, t(1000))
       assert BackfillPlan.ranges(p) == [r(120, 123)]
       assert copied(p, [t(90), t(150)]) == []
-      assert BackfillPlan.minutes(p) == []
     end
 
     test "a reading inside the hole is copied, its claim from its own time" do
@@ -163,49 +154,6 @@ defmodule KickTracker.Collector.BackfillPlanTest do
         late = plan(native, [r(0, 5000)], pad, t(1000 + settle), settle_s: settle)
         assert copied(late, [reading]) == [reading]
       end
-    end
-  end
-
-  describe "chat minutes" do
-    test "aligned inward: a candidate starting at :00, :00.000001, :30 or :59.999999" do
-      for {start, first} <- [{0, 0}, {0.000001, 60}, {30, 60}, {59.999999, 60}] do
-        # Our period vouching up to `start`, and from 600 on.
-        p = plan([{t(-600), t(start - 60)}, r(600, 900)], [r(-600, 900)], 60, t(2000))
-        assert hd(BackfillPlan.minutes(p)) == t(first)
-        assert List.last(BackfillPlan.minutes(p)) == t(540)
-      end
-
-      p = plan([r(-600, 0), r(599.999999, 900)], [r(-600, 900)], 60, t(2000))
-      assert List.last(BackfillPlan.minutes(p)) == t(480)
-    end
-
-    test "adjacent shadow periods make a whole minute; a 1 µs gap doesn't" do
-      native = [r(-600, 0), r(600, 900)]
-      # The first vouches to 150 (90 + 60); the second starts there.
-      touching = [r(-600, 90), r(150, 900)]
-      gap = [r(-600, 90), r(150.000001, 900)]
-      assert t(120) in BackfillPlan.minutes(plan(native, touching, 60, t(2000)))
-      refute t(120) in BackfillPlan.minutes(plan(native, gap, 60, t(2000)))
-      assert t(180) in BackfillPlan.minutes(plan(native, gap, 60, t(2000)))
-    end
-
-    test "a cutoff in the middle of a minute leaves that minute for later" do
-      p = plan([r(-600, 0)], [r(-600, 1000)], 60, t(270 + 240), settle_s: 240)
-      assert BackfillPlan.minutes(p) == [t(60), t(120), t(180)]
-    end
-
-    test "the shadow's row where we have none; ours only when it counts the same" do
-      minutes = for m <- 0..6, do: t(m * 60)
-      # 60: a minute we heard part of; 120: one a pass copied and died before
-      # recording; 300: every chatter in it removed here, still counted.
-      shadow = %{t(0) => 2, t(120) => 3, t(240) => 1, t(300) => 5}
-      local = %{t(60) => 4, t(120) => 3}
-      # 240 and 360 were recorded earlier as quiet.
-      imported = [r(240, 240), r(360, 360)]
-
-      {copy, runs} = BackfillPlan.chat(minutes, shadow, local, imported)
-      assert copy == [t(0), t(240), t(300)]
-      assert runs == [r(0, 0), r(120, 180), r(300, 300)]
     end
   end
 
@@ -289,10 +237,9 @@ defmodule KickTracker.Collector.BackfillPlanTest do
     # vouches exactly the hole.
     p = plan([r(0, 100), r(160, 300), r(420, 500)], [r(300, 360)], 60, t(5000))
     assert BackfillPlan.ranges(p) == [r(360, 420)]
-    assert BackfillPlan.minutes(p) == [t(360)]
   end
 
-  property "ranges are positive, inside our holes and the shadow's coverage; minutes whole" do
+  property "ranges are positive, inside our holes and the shadow's coverage" do
     periods =
       list_of(
         bind(integer(0..30_000_000), fn a ->
@@ -334,15 +281,6 @@ defmodule KickTracker.Collector.BackfillPlanTest do
           refute covered?.(native, ms)
           assert covered?.(shadow, ms)
         end
-      end
-
-      for m <- BackfillPlan.minutes(p) do
-        assert m.second == 0 and elem(m.microsecond, 0) == 0
-
-        assert Enum.any?(BackfillPlan.ranges(p), fn {a, b} ->
-                 not DateTime.before?(m, a) and
-                   DateTime.compare(DateTime.add(m, 60), b) != :gt
-               end)
       end
     end
   end

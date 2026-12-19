@@ -26,26 +26,23 @@ defmodule KickTracker.KickUsers do
         %{id: id, username: username, seen_at: seen_at}
       end)
 
-    # Postgres takes at most 65 535 parameters a statement (three a row).
-    for chunk <- Enum.chunk_every(rows, 5_000) do
-      Repo.insert_all("kick_users", chunk,
-        on_conflict:
-          from(u in "kick_users",
-            update: [
-              set: [
-                username:
-                  fragment(
-                    "CASE WHEN EXCLUDED.seen_at >= ? THEN EXCLUDED.username ELSE ? END",
-                    u.seen_at,
-                    u.username
-                  ),
-                seen_at: fragment("GREATEST(EXCLUDED.seen_at, ?)", u.seen_at)
-              ]
+    Repo.insert_all("kick_users", rows,
+      on_conflict:
+        from(u in "kick_users",
+          update: [
+            set: [
+              username:
+                fragment(
+                  "CASE WHEN EXCLUDED.seen_at >= ? THEN EXCLUDED.username ELSE ? END",
+                  u.seen_at,
+                  u.username
+                ),
+              seen_at: fragment("GREATEST(EXCLUDED.seen_at, ?)", u.seen_at)
             ]
-          ),
-        conflict_target: :id
-      )
-    end
+          ]
+        ),
+      conflict_target: :id
+    )
 
     :ok
   end
