@@ -478,6 +478,8 @@ defmodule KickTracker.Series do
   # Whether each bucket was mostly covered. A bucket runs to the next
   # one's start (days and weeks vary with daylight saving), the last to
   # `to`, and only up to now: the future is neither.
+  defp covered_mask([], _to, _periods, _pad), do: []
+
   defp covered_mask(grid, to, periods, pad) do
     ok = Enum.filter(periods, & &1.ok)
     now = DateTime.utc_now()

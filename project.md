@@ -764,7 +764,7 @@ coverage, usernames, processed marks, learnt channel ids and slugs) is an
   once**, even if the process dies between the commit and the journal
   delete.
 - The database away (refused, restarting, a lock timeout during a
-  migration) is waited out with backoff up to 30s; nothing is lost, and a
+  migration, its disk full) is waited out with backoff up to 30s; nothing is lost, and a
   collector restarted meanwhile finds its journal where it left it.
 - A write that can never apply is found by retrying the batch one write at
   a time and **set aside** (`buried`), so it can't block the others; the
