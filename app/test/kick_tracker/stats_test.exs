@@ -84,4 +84,37 @@ defmodule KickTracker.StatsTest do
     assert Stats.current_values(id) == {%{"title" => "b", "category" => "15"}, at(60)}
     assert length(rows("stream_changes", ["id"])) == 3
   end
+
+  test "attributing chat leaves the channel's compressed history alone", %{c: c} do
+    start = ~U[2026-09-20 12:00:00Z]
+    until = DateTime.add(start, 120)
+
+    # A long history, compressed, and two minutes of the new stream.
+    Repo.query!(
+      """
+      INSERT INTO chat_minutes (channel_id, minute, messages, chatters)
+      SELECT $1::bigint, m, 1, 1
+      FROM generate_series($2::timestamptz - interval '40 days', $2::timestamptz - interval '20 days', '10 minutes') m
+      UNION ALL SELECT $1::bigint, $2::timestamptz + n * interval '1 minute', 1, 1 FROM generate_series(0, 1) n
+      """,
+      [c.id, start]
+    )
+
+    Repo.query!(
+      "SELECT compress_chunk(c) FROM show_chunks('chat_minutes', older_than => $1::timestamptz) c",
+      [DateTime.add(start, -10, :day)]
+    )
+
+    Repo.query!("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 100")
+
+    # Whichever way Postgres plans the prepared statement.
+    for {plan, n} <- [{"force_custom_plan", 0}, {"force_generic_plan", 1}] do
+      Repo.query!("SET LOCAL plan_cache_mode = #{plan}")
+      id = stream!(c, DateTime.add(start, n * 60), DateTime.add(start, (n + 1) * 60))
+      assert :ok = KickTracker.Stats.attribute_chat(c.id, id, until)
+
+      assert %{rows: [[1]]} =
+               Repo.query!("SELECT count(*) FROM chat_minutes WHERE stream_id = $1", [id])
+    end
+  end
 end

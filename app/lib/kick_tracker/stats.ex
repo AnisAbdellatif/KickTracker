@@ -328,15 +328,25 @@ defmodule KickTracker.Stats do
   """
   @spec attribute_chat(integer(), integer(), DateTime.t()) :: :ok
   def attribute_chat(channel_id, stream_id, until) do
+    # Read first, not joined: TimescaleDB leaves compressed chunks alone only
+    # when the UPDATE's own range is known; joined, it decompressed the
+    # channel's whole history and hit its limit per transaction.
+    %{rows: [[from, to]]} =
+      Repo.query!(
+        """
+        SELECT date_trunc('minute', started_at),
+               LEAST(COALESCE(ended_at, $2::timestamptz), $2::timestamptz)
+        FROM streams WHERE id = $1
+        """,
+        [stream_id, until]
+      )
+
     Repo.query!(
       """
-      WITH s AS (SELECT started_at, ended_at FROM streams WHERE id = $2),
-      moved AS (
+      WITH moved AS (
         UPDATE chat_minutes m SET stream_id = $2
-        FROM s
         WHERE m.channel_id = $1 AND m.stream_id IS NULL
-          AND m.minute >= date_trunc('minute', s.started_at)
-          AND m.minute < LEAST(COALESCE(s.ended_at, $3::timestamptz), $3::timestamptz)
+          AND m.minute >= $3::timestamptz AND m.minute < $4::timestamptz
         RETURNING m.minute
       )
       INSERT INTO chat_stream_users AS u (stream_id, user_id, messages, first_at, last_at)
@@ -349,7 +359,7 @@ defmodule KickTracker.Stats do
         first_at = LEAST(u.first_at, EXCLUDED.first_at),
         last_at = GREATEST(u.last_at, EXCLUDED.last_at)
       """,
-      [channel_id, stream_id, until]
+      [channel_id, stream_id, from, to]
     )
 
     :ok
