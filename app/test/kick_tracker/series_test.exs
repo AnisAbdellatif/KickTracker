@@ -58,6 +58,18 @@ defmodule KickTracker.SeriesTest do
     assert chat.gaps == [[DateTime.to_unix(at(10)), DateTime.to_unix(at(20))]]
   end
 
+  test "an empty range starting on a whole minute has no buckets", %{c: c, s: s} do
+    t = ~U[2026-03-02 20:00:00Z]
+
+    for res <- [:raw, :m5, :hour] do
+      assert %{t: [], messages: []} = Series.chat(c, t, t, res)
+      assert %{t: []} = Series.support(c, t, t, res)
+    end
+
+    stream = %{channel_id: c.id, started_at: t, ended_at: t}
+    assert %{t: [], chatters: []} = Series.active_chatters(stream, 5)
+  end
+
   test "coverage is the share of the period collected, from when tracking began", %{c: c} do
     c = %{c | tracked_since: at(0)}
     assert_in_delta Series.coverage(c, "api", at(-600), at(60)), 50 / 60, 0.001
