@@ -192,4 +192,24 @@ defmodule KickTracker.PrivacyTest do
              {"privacy.find", "someone_else"}
            ]
   end
+
+  test "someone who chatted often is deleted from compressed history; the others stay" do
+    c = channel!()
+
+    Repo.query!(
+      """
+      INSERT INTO chat_minute_users (channel_id, minute, user_id, messages)
+      SELECT $1::bigint, timestamptz '2026-03-02 00:00Z' + n * interval '1 minute', u, 1
+      FROM generate_series(0, 299) n, unnest(ARRAY[7, $2::bigint]) u
+      """,
+      [c.id, @person]
+    )
+
+    Repo.query!("SELECT compress_chunk(c) FROM show_chunks('chat_minute_users') c")
+    Repo.query!("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 100")
+
+    assert %{chat_minutes: 300} = Privacy.delete(@person)
+    assert %{chat_minutes: 0} = Privacy.find(@person)
+    assert %{chat_minutes: 300} = Privacy.find(7)
+  end
 end

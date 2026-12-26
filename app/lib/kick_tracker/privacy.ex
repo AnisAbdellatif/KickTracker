@@ -71,6 +71,10 @@ defmodule KickTracker.Privacy do
     {:ok, result} =
       Repo.transaction(
         fn ->
+          # TimescaleDB's default limit refuses anyone who chatted often: it
+          # decompresses every batch they appear in, and only those.
+          Repo.query!("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
+
           %{num_rows: minutes} =
             Repo.query!("DELETE FROM chat_minute_users WHERE user_id = $1", [user_id])
 
