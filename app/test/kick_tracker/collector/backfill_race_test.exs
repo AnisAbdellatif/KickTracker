@@ -42,7 +42,18 @@ defmodule KickTracker.Collector.BackfillRaceTest do
         [@kick_id]
       )
 
-    c = unboxed(fn -> channel!(kick_user_id: @kick_id) end)
+    c =
+      unboxed(fn ->
+        c = channel!(kick_user_id: @kick_id)
+        # The week's chunk, as live collection has already made it: making
+        # it locks `streams`, which these tests hold.
+        samples!(c, stream!(c, at(0)), [{at(0), 1}])
+
+        for t <- ~w(viewer_samples streams),
+            do: Repo.query!("DELETE FROM #{t} WHERE channel_id = $1", [c.id])
+
+        c
+      end)
 
     on_exit(fn ->
       unboxed(fn ->

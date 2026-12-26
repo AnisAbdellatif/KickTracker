@@ -854,14 +854,21 @@ defmodule KickTracker.Reports do
         WHERE v.channel_id IN (SELECT channel_id FROM chans)
           AND v.observed_at >= $2::timestamptz - make_interval(secs => $4::int) AND v.observed_at < $3
           AND v.stream_id NOT IN (SELECT stream_id FROM excluded_streams)
+      ),
+      -- Materialized: joined to channels directly, all of the above was
+      -- computed again for every public channel (no statistics on so small
+      -- a table, so the planner expects one).
+      totals AS MATERIALIZED (
+        SELECT channel_id, (sum(viewers * greatest(w, 0)) / 3600)::float AS hours_watched,
+               sum(greatest(w, 0))::float AS airtime_s, avg(viewers)::float AS avg_viewers,
+               -- a flagged reading (a glitch) is never a peak (§19.2)
+               max(viewers) FILTER (WHERE NOT flagged) AS peak_viewers
+        FROM weighted WHERE category_id = $1 AND observed_at >= $2
+        GROUP BY 1
       )
-      SELECT c.id, c.slug, (sum(w.viewers * greatest(w.w, 0)) / 3600)::float, sum(greatest(w.w, 0))::float,
-             avg(w.viewers)::float,
-             -- a flagged reading (a glitch) is never a peak (§19.2)
-             max(w.viewers) FILTER (WHERE NOT w.flagged)
-      FROM weighted w JOIN channels c ON c.id = w.channel_id AND c.visibility = 'public'
-      WHERE w.category_id = $1 AND w.observed_at >= $2
-      GROUP BY 1, 2 ORDER BY 3 DESC
+      SELECT c.id, c.slug, t.hours_watched, t.airtime_s, t.avg_viewers, t.peak_viewers
+      FROM totals t JOIN channels c ON c.id = t.channel_id AND c.visibility = 'public'
+      ORDER BY 3 DESC
       """,
       [category_id, from, to, Metrics.cap_s()]
     ).rows

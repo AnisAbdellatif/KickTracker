@@ -241,6 +241,40 @@ defmodule KickTracker.ReportsTest do
     assert [%{peak_viewers: 510}] = Reports.category_channels(78, at(0), at(10))
   end
 
+  test "a category's readings are gone through once, however many channels there are" do
+    category!(79, "Busycategory")
+
+    for i <- 1..5 do
+      c = channel!()
+      s = stream!(c, at(0), at(120))
+      samples!(c, s, for(m <- 1..119, do: {at(m), 100 * i}), 79)
+    end
+
+    test = self()
+
+    :telemetry.attach(
+      "category-query",
+      [:kick_tracker, :repo, :query],
+      fn _, _, meta, _ -> send(test, {:sql, meta.query, meta.params}) end,
+      nil
+    )
+
+    rows = Reports.category_channels(79, at(0), at(120))
+    :telemetry.detach("category-query")
+    assert Enum.map(rows, & &1.peak_viewers) == [500, 400, 300, 200, 100]
+    assert_received {:sql, sql, params}
+
+    # The pass over the readings sits in a materialized part of the plan, so no
+    # join order repeats it per channel. In production 47 channels meant 47
+    # passes and a timeout; so small a database never picks that order itself.
+    %{rows: [[[%{"Plan" => plan}]]]} = Repo.query!("EXPLAIN (FORMAT JSON) " <> sql, params)
+    totals = Enum.find(plan_nodes(plan), &(&1["Subplan Name"] == "CTE totals"))
+    assert totals, "the per-channel totals are not materialized"
+    assert Enum.any?(plan_nodes(totals), &(&1["Node Type"] == "WindowAgg"))
+  end
+
+  defp plan_nodes(node), do: [node | Enum.flat_map(node["Plans"] || [], &plan_nodes/1)]
+
   test "an excluded stream is in no chatter figure", %{c: c, s1: s1, s2: s2} do
     other = channel!(slug: "otherstreamer")
     o1 = stream!(other, at(10), at(70))
