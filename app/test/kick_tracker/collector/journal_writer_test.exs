@@ -98,6 +98,26 @@ defmodule KickTracker.Collector.JournalWriterTest do
     assert followers() == [1]
   end
 
+  test "a full disk is waited out, not set aside" do
+    c = channel!()
+    :ok = Journal.append_to(:test_journal, [sample(c, 0, 1)], 0)
+    full = :counters.new(1, [])
+
+    apply = fn op ->
+      if :counters.get(full, 1) == 0,
+        do: Repo.query!("DO $$ BEGIN RAISE disk_full; END $$"),
+        else: KickTracker.Collector.Ops.apply!(op)
+    end
+
+    writer(apply: apply)
+    assert {:error, %Postgrex.Error{}} = Writer.drain(:test_writer)
+    assert %{depth: 1, buried: 0} = Journal.stats(:test_journal)
+
+    :counters.add(full, 1, 1)
+    assert :ok = Writer.drain(:test_writer)
+    assert followers() == [1]
+  end
+
   test "nothing is applied twice: the mark in Postgres wins over the journal" do
     c = channel!()
 

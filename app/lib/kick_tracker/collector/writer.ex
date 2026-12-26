@@ -7,7 +7,7 @@ defmodule KickTracker.Collector.Writer do
       (`collector_journal_marks`) in the same transaction, so a crash
       between the commit and the journal delete replays nothing.
     * **The database away** (connection refused, restarting, a lock
-      timeout during a migration) is waited out with backoff from 1s to
+      timeout during a migration, its disk full) is waited out with backoff from 1s to
       30s; the writes stay on disk.
     * **A write that can never apply** is found by retrying the batch one
       write at a time, and set aside (`Journal.bury/2`) so it can't block
@@ -33,7 +33,7 @@ defmodule KickTracker.Collector.Writer do
   # Postgres errors that mean "later", not "never".
   @transient ~w(admin_shutdown crash_shutdown cannot_connect_now too_many_connections
                 lock_not_available deadlock_detected serialization_failure query_canceled
-                read_only_sql_transaction)a
+                read_only_sql_transaction disk_full)a
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []),
